@@ -195,7 +195,7 @@ enum Msg {
 
 /// 可克隆的报文发送端，给「逐字粘贴」这类后台线程用。
 ///
-/// 两种后端：本进程直接持有 USB 线程（单机模式），或转发给 daemon（总线模式）。
+/// 两种后端：本进程直接持有 USB 线程（单机模式），或转发给核心服务（总线模式）。
 #[derive(Clone)]
 pub struct PacketTx {
     local: Option<Sender<Msg>>,
@@ -687,7 +687,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// 一个入口（GUI / `--web` / `--mcp`）到 KVM 卡的连接。
 ///
-/// 有 daemon 在跑就走总线（`Bus`），否则退回单机（`Local`，自己开 USB 线程）。
+/// 有核心服务在跑就走总线（`Bus`），否则退回单机（`Local`，自己开 USB 线程）。
 /// 这样「GUI 开着就不能开网页」的独占冲突就没有了。
 pub enum Service {
     Local(UsbService),
@@ -695,17 +695,17 @@ pub enum Service {
 }
 
 impl Service {
-    /// 优先连 daemon；没有就把 daemon 拉起来；都失败才自己持卡。
+    /// 优先连核心服务；没有就把核心服务拉起来；都失败才自己持卡。
     ///
-    /// 设 `KVM_CARD_MINI_NO_DAEMON=1` 可强制单机模式（老行为）。
+    /// 设 `KVM_CARD_MINI_NO_CORE=1` 可强制单机模式（老行为）。
     pub fn open(shared: Arc<Shared>, notify: crate::video::Notify) -> Result<Self> {
-        if std::env::var("KVM_CARD_MINI_NO_DAEMON").is_err() {
+        if std::env::var("KVM_CARD_MINI_NO_CORE").is_err() {
             if let Some(client) =
                 crate::bus::BusClient::connect(Arc::clone(&shared), notify.clone())?
             {
                 return Ok(Service::Bus(Arc::new(client)));
             }
-            if crate::bus::spawn_daemon().is_ok() {
+            if crate::bus::spawn_core().is_ok() {
                 for _ in 0..40 {
                     std::thread::sleep(Duration::from_millis(80));
                     if let Some(client) =
@@ -763,7 +763,7 @@ impl Service {
     pub fn refresh_devices(&self) {
         match self {
             Service::Local(s) => s.refresh_devices(),
-            // 总线模式下设备表由 daemon 维护，随状态一起下发；
+            // 总线模式下设备表由核心服务维护，随状态一起下发；
             // 客户端再发 refresh 会和「状态更新→UI 再刷新」形成死循环。
             Service::Bus(_) => {}
         }
@@ -779,7 +779,7 @@ impl Service {
     pub fn shutdown(&self) {
         match self {
             Service::Local(s) => s.shutdown(),
-            // daemon 不归客户端管：断开自己这条连接就好
+            //核心服务不归客户端管：断开自己这条连接就好
             Service::Bus(b) => b.stop(),
         }
     }

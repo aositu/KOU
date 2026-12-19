@@ -33,12 +33,12 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--probe") {
         return usb::probe();
     }
-    if args.iter().any(|a| a == "--daemon") {
-        return kvm_card_mini::bus::run_daemon();
+    if args.iter().any(|a| a == "--core") {
+        return kvm_card_mini::bus::run_core();
     }
-    if args.iter().any(|a| a == "--stop-daemon") {
-        kvm_card_mini::bus::stop_daemon()?;
-        println!("daemon 已停止。");
+    if args.iter().any(|a| a == "--stop-core") {
+        kvm_card_mini::bus::stop_core()?;
+        println!("核心服务已停止。");
         return Ok(());
     }
     if args.iter().any(|a| a == "--web") {

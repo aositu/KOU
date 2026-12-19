@@ -136,7 +136,7 @@ impl VideoShared {
 }
 
 impl VideoShared {
-    /// 远端（daemon 总线）送来的帧：只更新最新帧与计数，其余交给 UI 读。
+    /// 远端（核心服务总线）送来的帧：只更新最新帧与计数，其余交给 UI 读。
     pub fn publish(&self, frame: Frame) {
         self.frames.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut slot) = self.latest.lock() {
@@ -560,7 +560,7 @@ mod tests {
     }
 }
 
-/// 画面来源：本进程直接抓采集卡，或者从 daemon 总线收帧。
+/// 画面来源：本进程直接抓采集卡，或者从核心服务总线收帧。
 pub enum VideoSource {
     Local(VideoLink),
     Remote(Arc<VideoShared>),

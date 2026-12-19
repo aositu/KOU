@@ -86,7 +86,7 @@ impl Server {
         if self.video.is_some() {
             return Ok(());
         }
-        // 有 daemon 就直接用它的画面，别再去抢采集卡
+        // 有核心服务就直接用它的画面，别再去抢采集卡
         if let Some(bus) = self.service.bus().cloned() {
             self.video = Some(VideoSource::Remote(bus.video()));
             return Ok(());

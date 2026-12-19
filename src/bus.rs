@@ -1,15 +1,15 @@
-//! 本机总线：「持卡进程」（daemon）与各入口（GUI / `--web` / `--mcp`）之间的通道。
+//! 本机总线：「持卡进程」（核心服务）与各入口（GUI / `--web` / `--mcp`）之间的通道。
 //!
 //! 起因：hidapi 对设备的占用是**独占**的。同一时刻两个进程各自
 //! `hid_open_path`，第二个必然拿到 `0xE00002C5 exclusive access`，
 //! 于是「GUI 开着就不能开网页」。
 //!
-//! 解决：只让一个进程碰硬件。`--daemon` 启动后独占 HID + 采集卡，
+//! 解决：只让一个进程碰硬件。`--core` 启动后独占 HID + 采集卡，
 //! 客户端连本机 unix socket，把「发包 / 订阅状态 / 收帧」当成普通请求发过去。
 //!
 //! 协议（双向）：
-//!   * 客户端 → daemon：一行一个 JSON，`{"cmd":"packet","hex":"..","urgent":true}`
-//!   * daemon → 客户端：`[u8 type][u32 长度][负载]`，type = b'J' 状态 JSON / b'F' 视频帧
+//!   * 客户端 →核心服务：一行一个 JSON，`{"cmd":"packet","hex":"..","urgent":true}`
+//!   *核心服务→ 客户端：`[u8 type][u32 长度][负载]`，type = b'J' 状态 JSON / b'F' 视频帧
 //!
 //! 帧用未压缩 RGBA 直传（本机 socket，省一次编解码；1080p30 约 240MB/s，
 //! unix socket 扛得住），这样 GUI 拿到的画面和直连采集卡一模一样，录像不带 JPEG 味。
@@ -38,13 +38,13 @@ type Notify = Arc<dyn Fn() + Send + Sync>;
 pub const MSG_JSON: u8 = b'J';
 pub const MSG_FRAME: u8 = b'F';
 
-/// daemon 的 socket 路径：跟配置文件放同一个目录。
+///核心服务的 socket 路径：跟配置文件放同一个目录。
 pub fn socket_path() -> PathBuf {
     Config::path()
         .parent()
         .map(|d| d.to_path_buf())
         .unwrap_or_else(|| std::env::temp_dir())
-        .join("daemon.sock")
+        .join("core.sock")
 }
 
 fn frame_msg_owned(payload: Vec<u8>) -> Arc<Vec<u8>> {
@@ -94,7 +94,7 @@ struct Hub {
 
 fn push_handle(h: &ClientHandle, msg: Arc<Vec<u8>>) {
     // 慢客户端积压时丢新帧（画面本来就要的是"最新"，丢哪一帧无所谓），
-    // 这样单个卡住的网页不会把 daemon 的内存吃掉。
+    // 这样单个卡住的网页不会把核心服务的内存吃掉。
     let _ = h.tx.try_send(msg);
 }
 
@@ -298,18 +298,18 @@ fn start_camera(cfg: &Config, notify: Notify) -> Option<VideoLink> {
     match VideoLink::start(entry, notify) {
         Ok(link) => Some(link),
         Err(e) => {
-            log::warn!("daemon 启动采集失败：{e:#}");
+            log::warn!("核心服务启动采集失败：{e:#}");
             None
         }
     }
 }
 
-/// 跑 daemon：独占硬件 + 监听 socket，直到进程被杀。
-pub fn run_daemon() -> Result<()> {
+/// 跑核心服务：独占硬件 + 监听 socket，直到进程被杀。
+pub fn run_core() -> Result<()> {
     let path = socket_path();
-    if daemon_running() {
+    if core_running() {
         bail!(
-            "已经有一个 daemon 在运行（{}），不要重复启动",
+            "已经有一个核心服务在运行（{}），不要重复启动",
             path.display()
         );
     }
@@ -348,10 +348,10 @@ pub fn run_daemon() -> Result<()> {
         quit: std::sync::atomic::AtomicBool::new(false),
     });
 
-    shared.log(format!("daemon 已启动，监听 {}", path.display()));
-    println!("KVM Card Mini daemon 已启动：{}", path.display());
+    shared.log(format!("核心服务已启动，监听 {}", path.display()));
+    println!("KVM Card Mini 核心服务已启动：{}", path.display());
     println!("按 Ctrl+C 退出。");
-    log::info!("daemon 监听 {}", path.display());
+    log::info!("核心服务监听 {}", path.display());
 
     // 帧泵：取最新帧 → 广播给所有客户端（同一帧只序列化一次）
     if let Some(link) = video_link {
@@ -468,12 +468,12 @@ pub fn run_daemon() -> Result<()> {
         }
     }
     let _ = fs::remove_file(&socket_path());
-    println!("daemon 已退出。");
+    println!("核心服务已退出。");
     Ok(())
 }
 
-/// daemon 是否在跑（能连上就算）。
-pub fn daemon_running() -> bool {
+///核心服务是否在跑（能连上就算）。
+pub fn core_running() -> bool {
     let path = socket_path();
     if !path.exists() {
         return false;
@@ -483,7 +483,7 @@ pub fn daemon_running() -> bool {
 
 // ---------------------------------------------------------------- 客户端
 
-/// 到 daemon 的连接。所有方法都可以从任意线程调，内部加锁。
+/// 到核心服务的连接。所有方法都可以从任意线程调，内部加锁。
 pub struct BusClient {
     shared: Arc<Shared>,
     video: Arc<VideoShared>,
@@ -494,7 +494,7 @@ pub struct BusClient {
 }
 
 impl BusClient {
-    /// 连本机 daemon；没有 daemon 就返回 None（调用方退回单机模式）。
+    /// 连本机核心服务；没有核心服务就返回 None（调用方退回单机模式）。
     pub fn connect(shared: Arc<Shared>, notify: Notify) -> Result<Option<Self>> {
         let path = socket_path();
         if !path.exists() {
@@ -523,7 +523,7 @@ impl BusClient {
                     if let Some(stream) = r.take() {
                         client_loop(stream, &sh, &vd, &nt);
                     }
-                    // daemon 断了（重启/退出）：隔一会儿重连，画面自己会恢复
+                    //核心服务断了（重启/退出）：隔一会儿重连，画面自己会恢复
                     thread::sleep(Duration::from_millis(1500));
                     match UnixStream::connect(socket_path()) {
                         Ok(s) => {
@@ -546,7 +546,7 @@ impl BusClient {
                         }
                         Err(_) => {
                             if vd.error().is_none() {
-                                vd.set_error(Some("与 daemon 的连接断开了，正在重连…".into()));
+                                vd.set_error(Some("与核心服务的连接断开了，正在重连…".into()));
                                 (nt)();
                             }
                         }
@@ -607,7 +607,7 @@ impl BusClient {
         let _ = self.request(json!({"cmd": "status"}));
     }
 
-    /// 让 daemon 开始给自己推帧。`raw` = 未压缩 RGBA（本机用），否则 JPEG。
+    /// 让核心服务开始给自己推帧。`raw` = 未压缩 RGBA（本机用），否则 JPEG。
     pub fn request_frames(&self, raw: bool) {
         if !self.frames_on.swap(true, Ordering::Relaxed) {
             let codec = if raw { "raw" } else { "jpeg" };
@@ -623,8 +623,8 @@ impl BusClient {
         let _ = self.request(json!({"cmd": "stop"}));
     }
 
-    /// 让 daemon 整体退出（`--stop-daemon` 用）。
-    pub fn quit_daemon(&self) {
+    /// 让核心服务整体退出（`--stop-core` 用）。
+    pub fn quit_core(&self) {
         let _ = self.request(json!({"cmd": "quit"}));
     }
 }
@@ -693,7 +693,7 @@ fn client_loop(mut r: UnixStream, shared: &Shared, video: &VideoShared, notify: 
     let mut head = [0u8; 5];
     loop {
         if r.read_exact(&mut head).is_err() {
-            video.set_error(Some("与 daemon 的连接断开了，正在重连…".into()));
+            video.set_error(Some("与核心服务的连接断开了，正在重连…".into()));
             (notify)();
             return;
         }
@@ -760,14 +760,14 @@ fn client_loop(mut r: UnixStream, shared: &Shared, video: &VideoShared, notify: 
 
 
 
-/// 后台拉起一个 daemon（GUI / --web / --mcp 在发现没有 daemon 时自动调用）。
-pub fn spawn_daemon() -> Result<()> {
+/// 后台拉起一个核心服务（GUI / --web / --mcp 在发现没有核心服务时自动调用）。
+pub fn spawn_core() -> Result<()> {
     use std::process::{Command, Stdio};
     let exe = std::env::current_exe().context("无法定位自身可执行文件")?;
     let log_path = Config::path()
         .parent()
-        .map(|d| d.join("daemon.log"))
-        .unwrap_or_else(|| std::env::temp_dir().join("kvm-daemon.log"));
+        .map(|d| d.join("core.log"))
+        .unwrap_or_else(|| std::env::temp_dir().join("kvm-core.log"));
     let out = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -775,22 +775,22 @@ pub fn spawn_daemon() -> Result<()> {
         .ok();
     let err = out.as_ref().and_then(|f| f.try_clone().ok());
     let mut cmd = Command::new(exe);
-    cmd.arg("--daemon")
+    cmd.arg("--core")
         .stdin(Stdio::null())
         .stdout(out.map(Stdio::from).unwrap_or_else(Stdio::null))
         .stderr(err.map(Stdio::from).unwrap_or_else(Stdio::null));
-    cmd.spawn().context("无法启动 daemon 进程")?;
+    cmd.spawn().context("无法启动核心服务进程")?;
     Ok(())
 }
 
 
-/// 让正在跑的 daemon 退出（`--stop-daemon`）。
-pub fn stop_daemon() -> Result<()> {
+/// 让正在跑的核心服务退出（`--stop-core`）。
+pub fn stop_core() -> Result<()> {
     let path = socket_path();
     if !path.exists() {
-        bail!("没有 daemon 在运行");
+        bail!("没有核心服务在运行");
     }
-    let mut stream = UnixStream::connect(&path).context("无法连接 daemon")?;
+    let mut stream = UnixStream::connect(&path).context("无法连接核心服务")?;
     stream.write_all(b"{\"cmd\":\"quit\"}\n")?;
     stream.flush()?;
     // 等 socket 消失，最多 3 秒

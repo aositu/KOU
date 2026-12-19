@@ -88,7 +88,7 @@ async fn run(opts: WebOptions) -> Result<()> {
 
     log::info!("网页服务已启动：http://{local}/?t={}", opts.token);
     println!("网页服务已启动：http://{local}/?t={}", opts.token);
-    println!("（键鼠控制由本进程或本机 daemon 执行；GUI / --mcp 可以同时跑）");
+    println!("（键鼠控制由本进程或本机核心服务执行；GUI / --mcp 可以同时跑）");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

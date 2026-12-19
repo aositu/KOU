@@ -164,7 +164,7 @@ impl App {
         let service = match Service::open(Arc::clone(&shared), Arc::clone(&notify)) {
             Ok(s) => {
                 if s.is_bus() {
-                    shared.log("已连上本机 daemon（键鼠与画面走总线）");
+                    shared.log("已连上本机核心服务（键鼠与画面走总线）");
                 }
                 Some(s)
             }
@@ -572,12 +572,12 @@ impl App {
     }
 
     pub fn start_video(&mut self) {
-        // 总线模式：画面由 daemon 采一次、广播给所有入口，不再自己开摄像头
+        // 总线模式：画面由核心服务采一次、广播给所有入口，不再自己开摄像头
         if let Some(bus) = self.service.as_ref().and_then(|s| s.bus()).cloned() {
             self.stop_video();
             bus.request_status();
             self.video = Some(VideoSource::Remote(bus.video()));
-            self.shared.log("画面来自 daemon（总线），本机不再重复打开采集卡");
+            self.shared.log("画面来自核心服务（总线），本机不再重复打开采集卡");
             return;
         }
         let Some(entry) = self.cameras.get(self.cam_sel).cloned() else {
