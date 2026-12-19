@@ -714,6 +714,12 @@ impl KvmApp {
                     }
                     return true;
                 }
+                KeyCode::KeyB => {
+                    if let Some(app) = self.app.as_mut() {
+                        app.toggle_side_panel();
+                    }
+                    return true;
+                }
                 KeyCode::KeyS => {
                     if let Some(app) = self.app.as_mut() {
                         app.take_shot();

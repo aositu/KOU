@@ -36,6 +36,8 @@ pub struct Config {
     pub mouse_rel: bool,
     /// 单次按键的保持时长（毫秒）。太短会被被控机的 HID 轮询漏掉。
     pub key_hold_ms: u32,
+    /// 是否显示右侧控制栏（隐藏后画面铺满）。
+    pub show_side: bool,
     /// 窗口外框位置与大小 [x, y, w, h]。
     pub window: Option<[i32; 4]>,
 }
@@ -63,6 +65,7 @@ impl Default for Config {
             camera: None,
             mouse_rel: false,
             key_hold_ms: 40,
+            show_side: true,
             window: None,
         }
     }

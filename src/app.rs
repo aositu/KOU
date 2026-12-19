@@ -890,6 +890,12 @@ impl App {
         self.show_log = !self.show_log;
     }
 
+    /// 收起/展开右侧控制栏（画面随之铺满）。
+    pub fn toggle_side_panel(&mut self) {
+        self.config.show_side = !self.config.show_side;
+        self.save_config();
+    }
+
     /// 退出前收尾：释放按键、断开连接、停采集。
     pub fn shutdown(&mut self) {
         self.release_all_input();
@@ -1004,7 +1010,9 @@ impl App {
         if self.show_log {
             self.log_panel(ui);
         }
-        self.side_panel(ui, window);
+        if self.config.show_side {
+            self.side_panel(ui, window);
+        }
         self.video_panel(ui);
         // 录制中给整个窗口描一圈红边，切到别的窗口回来也能一眼看出还在录
         if self.is_recording() {
@@ -1202,6 +1210,20 @@ impl App {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let side_hint = if self.config.show_side {
+                            "隐藏右侧控制栏（Cmd/Ctrl+Shift+B）"
+                        } else {
+                            "显示右侧控制栏（Cmd/Ctrl+Shift+B）"
+                        };
+                        let side_btn = egui::Button::new(RichText::new("▤ 侧栏").size(12.0));
+                        let side_btn = if self.config.show_side {
+                            side_btn
+                        } else {
+                            side_btn.fill(ACCENT.gamma_multiply(0.18))
+                        };
+                        if ui.add(side_btn).on_hover_text(side_hint).clicked() {
+                            self.toggle_side_panel();
+                        }
                         if ui
                             .button(if self.fullscreen { "退出全屏" } else { "全屏" })
                             .clicked()
@@ -1746,6 +1768,7 @@ impl App {
             ("Cmd+Shift+R", "开始 / 停止录制"),
             ("Cmd+Shift+F", "全屏切换"),
             ("Cmd+Shift+L", "显示 / 隐藏日志"),
+            ("Cmd+Shift+B", "显示 / 隐藏侧栏"),
             ("Esc", "退出相对模式"),
         ] {
             ui.horizontal(|ui| {
