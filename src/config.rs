@@ -38,6 +38,14 @@ pub struct Config {
     pub key_hold_ms: u32,
     /// 是否显示右侧控制栏（隐藏后画面铺满）。
     pub show_side: bool,
+    /// 是否开启浏览器访问（由核心服务监听，关掉桌面窗口也照旧可用）。
+    pub web_enabled: bool,
+    /// 浏览器访问端口。
+    pub web_port: u16,
+    /// 访问 token；为空且允许局域网时会被自动生成。
+    pub web_token: String,
+    /// 是否允许局域网/远程访问（否则只绑 127.0.0.1）。
+    pub web_allow_lan: bool,
     /// 窗口外框位置与大小 [x, y, w, h]。
     pub window: Option<[i32; 4]>,
 }
@@ -66,6 +74,10 @@ impl Default for Config {
             mouse_rel: false,
             key_hold_ms: 40,
             show_side: true,
+            web_enabled: false,
+            web_port: 7788,
+            web_token: String::new(),
+            web_allow_lan: false,
             window: None,
         }
     }
@@ -107,7 +119,36 @@ impl Config {
         if self.record_dir.as_os_str().is_empty() {
             self.record_dir = Self::default().record_dir;
         }
+        // 端口 0/1-1023 是特权端口或非法值，直接回落到默认
+        if self.web_port < 1024 {
+            self.web_port = 7788;
+        }
+        self.web_token = self.web_token.trim().to_string();
+        if self.web_token.len() > 64 {
+            self.web_token.truncate(64);
+        }
+        // 允许局域网却没有 token = 把机器裸奔在网上，不允许
+        if self.web_allow_lan && self.web_token.is_empty() {
+            self.web_token = gen_token();
+        }
         self
+    }
+
+    /// 浏览器服务该绑哪个地址：默认只听本机。
+    pub fn web_bind(&self) -> &'static str {
+        if self.web_allow_lan {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        }
+    }
+
+    /// 打开浏览器访问时保证有 token（局域网访问必须有，本机可空）。
+    pub fn ensure_web_token(&mut self) -> &str {
+        if self.web_token.is_empty() {
+            self.web_token = gen_token();
+        }
+        &self.web_token
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
@@ -119,6 +160,26 @@ impl Config {
         std::fs::write(&path, text)?;
         Ok(())
     }
+}
+
+/// 生成 12 位访问 token。不引 rand 依赖：时间 + pid + 栈地址做种，够挡路过的扫描。
+pub fn gen_token() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ ((std::process::id() as u64) << 17)
+        ^ (&gen_token as *const _ as u64);
+    let mut out = String::with_capacity(12);
+    for _ in 0..12 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        out.push(ALPHABET[(seed % ALPHABET.len() as u64) as usize] as char);
+    }
+    out
 }
 
 /// 确保目录存在且可写；不可写时返回原因，调用方负责回落到默认目录。

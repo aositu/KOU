@@ -90,6 +90,9 @@ struct Hub {
     next_client: AtomicU64,
     started: Instant,
     quit: std::sync::atomic::AtomicBool,
+    /// 网页监听归核心服务持有：桌面窗口关了，浏览器照样能进。
+    web: Mutex<Option<crate::web::WebHandle>>,
+    web_err: Mutex<Option<String>>,
 }
 
 fn push_handle(h: &ClientHandle, msg: Arc<Vec<u8>>) {
@@ -150,8 +153,80 @@ fn snapshot(hub: &Hub) -> Value {
         "mcu": mcu.map(|s| json!({"leds": s.leds, "flags": s.flags, "led_auto": s.led_auto})),
         "switch": sw.map(|s| json!({"power": s.power, "dir": s.direction_target, "enabled": s.enabled})),
         "video": {"format": format, "frames": frames, "fps": fps},
+        "web": web_snapshot(hub),
         "uptime": hub.started.elapsed().as_secs(),
     })
+}
+
+fn web_snapshot(hub: &Hub) -> Value {
+    let err = hub.web_err.lock().ok().and_then(|g| g.clone());
+    match hub.web.lock() {
+        Ok(g) => match g.as_ref() {
+            Some(h) => json!({
+                "on": true,
+                "port": h.port,
+                "url": h.url(),
+                "active": h.active(),
+                "error": err,
+            }),
+            None => json!({"on": false, "port": 0, "url": "", "active": false, "error": err}),
+        },
+        Err(_) => json!({"on": false, "port": 0, "url": "", "active": false, "error": err}),
+    }
+}
+
+/// 按配置对齐网页监听状态：配置说开就开、说关就关。
+/// 换端口/换绑定地址走同一条路（先停后起），避免两份监听打架。
+fn sync_web(hub: &Hub) {
+    // 先停旧的（把 handle 取出锁再 drop，别在持锁时 join 线程）
+    let old = hub.web.lock().ok().and_then(|mut g| g.take());
+    drop(old);
+    if let Ok(mut e) = hub.web_err.lock() {
+        *e = None;
+    }
+
+    let cfg = Config::load();
+    if !cfg.web_enabled {
+        hub.shared.set_web_info(None);
+        return;
+    }
+    let opts = crate::web::WebOptions {
+        host: cfg.web_bind().to_string(),
+        port: cfg.web_port,
+        token: cfg.web_token.clone(),
+    };
+    match crate::web::start(
+        Arc::clone(&hub.shared),
+        crate::web::WebDevice::Core(Arc::clone(&hub.service)),
+        opts,
+    ) {
+        Ok(h) => {
+            let url = h.url();
+            hub.shared.log(format!("浏览器访问已开启：{url}"));
+            hub.shared.set_web_info(Some(crate::usb::WebInfo {
+                on: true,
+                port: h.port,
+                url,
+                error: None,
+            }));
+            if let Ok(mut slot) = hub.web.lock() {
+                *slot = Some(h);
+            }
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            hub.shared.log(format!("浏览器访问未开启：{msg}"));
+            hub.shared.set_web_info(Some(crate::usb::WebInfo {
+                on: false,
+                port: cfg.web_port,
+                url: String::new(),
+                error: Some(msg.clone()),
+            }));
+            if let Ok(mut slot) = hub.web_err.lock() {
+                *slot = Some(msg);
+            }
+        }
+    }
 }
 
 fn decode_packet(v: &Value) -> Option<[u8; PACKET_LEN]> {
@@ -239,6 +314,19 @@ fn handle_client(stream: UnixStream, hub: Arc<Hub>) {
                         }
                     }
                 }
+            }
+            "web" => {
+                match v["action"].as_str().unwrap_or("restart") {
+                    "stop" => {
+                        let old = hub.web.lock().ok().and_then(|mut g| g.take());
+                        drop(old);
+                        hub.shared.set_web_info(None);
+                        hub.shared.log("浏览器访问已关闭");
+                    }
+                    // start / restart：都按配置文件对齐（GUI 先存配置再发这条）
+                    _ => sync_web(&hub),
+                }
+                let _ = out_tx.send(json_msg(&snapshot(&hub)));
             }
             "shutdown" => {
                 hub.service.shutdown();
@@ -346,7 +434,12 @@ pub fn run_core() -> Result<()> {
         next_client: AtomicU64::new(1),
         started: Instant::now(),
         quit: std::sync::atomic::AtomicBool::new(false),
+        web: Mutex::new(None),
+        web_err: Mutex::new(None),
     });
+
+    // 配置里开着浏览器访问就自动起（端口占用会写进状态，GUI 能看到原因）
+    sync_web(&hub);
 
     shared.log(format!("核心服务已启动，监听 {}", path.display()));
     println!("KVM Card Mini 核心服务已启动：{}", path.display());
@@ -467,6 +560,9 @@ pub fn run_core() -> Result<()> {
             }
         }
     }
+    // 网页监听随核心服务一起收掉，别留个孤儿在后台
+    let old = hub.web.lock().ok().and_then(|mut g| g.take());
+    drop(old);
     let _ = fs::remove_file(&socket_path());
     println!("核心服务已退出。");
     Ok(())
@@ -623,6 +719,11 @@ impl BusClient {
         let _ = self.request(json!({"cmd": "stop"}));
     }
 
+    /// 让核心服务重启/停止网页监听。
+    pub fn web_action(&self, action: &str) -> bool {
+        self.request(json!({"cmd": "web", "action": action}))
+    }
+
     /// 让核心服务整体退出（`--stop-core` 用）。
     pub fn quit_core(&self) {
         let _ = self.request(json!({"cmd": "quit"}));
@@ -652,6 +753,17 @@ fn apply_status(shared: &Shared, v: &Value) {
     }
     if let Ok(mut slot) = shared.error.lock() {
         *slot = v["error"].as_str().map(|s| s.to_string());
+    }
+    if let Some(w) = v["web"].as_object() {
+        let info = crate::usb::WebInfo {
+            on: w["on"].as_bool().unwrap_or(false),
+            port: w["port"].as_u64().unwrap_or(0) as u16,
+            url: w["url"].as_str().unwrap_or("").to_string(),
+            error: w["error"].as_str().map(|s| s.to_string()),
+        };
+        if let Ok(mut slot) = shared.web.lock() {
+            *slot = Some(info);
+        }
     }
     if let Some(lines) = v["log"].as_array() {
         let mut list: Vec<String> = lines

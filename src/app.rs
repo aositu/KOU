@@ -305,6 +305,19 @@ impl App {
     // ================= 截图 =================
 
     /// 截当前画面：落 PNG + 放进剪贴板。
+    /// 让核心服务按当前配置重启网页监听（GUI 只发命令，不自己起服务）。
+    fn apply_web(&mut self) {
+        match &self.service {
+            Some(s) if s.is_bus() => {
+                s.web_restart();
+            }
+            _ => {
+                self.shared
+                    .log("浏览器访问需要核心服务托管（当前是单机模式）");
+            }
+        }
+    }
+
     pub fn take_shot(&mut self) {
         let Some(link) = &self.video else {
             self.toast("还没有画面，先开播再截", WARN);
@@ -1773,6 +1786,120 @@ impl App {
         ui.label(RichText::new(stats).size(11.0).color(DIM));
         if let Some(err) = self.video.as_ref().and_then(|v| v.shared().error()) {
             ui.label(RichText::new(short(&err, 120)).size(11.0).color(BAD));
+        }
+
+        Self::section(ui, "远程访问（浏览器）");
+        let bus = self.service.as_ref().map(|s| s.is_bus()).unwrap_or(false);
+        let info = self.shared.web_info();
+        let mut enabled = self.config.web_enabled;
+        let resp = ui.add_enabled(
+            bus,
+            egui::Checkbox::new(&mut enabled, "开启浏览器访问"),
+        );
+        if !bus {
+            resp.clone().on_hover_text(
+                "浏览器访问由核心服务托管；当前是单机模式（KVM_CARD_MINI_NO_CORE）",
+            );
+        }
+        if resp.changed() {
+            self.config.web_enabled = enabled;
+            if enabled {
+                self.config.ensure_web_token();
+            }
+            self.save_config();
+            self.apply_web();
+        }
+        if self.config.web_enabled {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("端口").size(11.0).color(DIM));
+                let mut port = self.config.web_port as i32;
+                let r = ui.add(egui::DragValue::new(&mut port).range(1024..=65535).speed(1.0));
+                if r.has_focus() {
+                    self.text_focus = true;
+                }
+                if r.changed() {
+                    self.config.web_port = port.clamp(1024, 65535) as u16;
+                    self.save_config();
+                }
+                // 拖动中不重启监听，松手/失焦才真正换端口
+                if r.drag_stopped() || (r.lost_focus() && !r.changed()) {
+                    self.apply_web();
+                }
+            });
+            let mut lan = self.config.web_allow_lan;
+            if ui
+                .checkbox(&mut lan, "允许局域网 / 远程访问")
+                .on_hover_text("关闭时只绑 127.0.0.1；开启后局域网内任何拿到链接的人都能操作这台机器")
+                .changed()
+            {
+                self.config.web_allow_lan = lan;
+                if lan {
+                    self.config.ensure_web_token();
+                    self.toast("已允许局域网访问：请确认 token 没外泄", WARN);
+                }
+                self.save_config();
+                self.apply_web();
+            }
+            match &info {
+                Some(w) if w.on => {
+                    ui.horizontal(|ui| {
+                        Self::status_badge(ui, if w.on { "监听中" } else { "未开启" }, true);
+                        if ui.small_button("复制链接").clicked() {
+                            ui.ctx().copy_text(w.url.clone());
+                            self.toast("链接已复制", ACCENT);
+                        }
+                        if ui.small_button("打开").clicked() {
+                            let _ = std::process::Command::new("open").arg(&w.url).spawn();
+                        }
+                    });
+                    ui.label(
+                        RichText::new(short(&w.url, 42))
+                            .size(10.5)
+                            .monospace()
+                            .color(TEXT),
+                    );
+                    ui.label(
+                        RichText::new(if w.url.is_empty() || !w.url.contains("0.0.0.0") {
+                            "仅本机可访问".to_string()
+                        } else {
+                            "局域网可访问".to_string()
+                        })
+                        .size(10.5)
+                        .color(DIM),
+                    );
+                }
+                Some(w) => {
+                    ui.label(RichText::new("未监听").size(11.0).color(WARN));
+                    if let Some(e) = &w.error {
+                        ui.label(RichText::new(short(e, 120)).size(10.5).color(BAD));
+                        ui.label(
+                            RichText::new("端口被占用？换个端口再试")
+                                .size(10.5)
+                                .color(DIM),
+                        );
+                    }
+                }
+                None => {
+                    ui.label(
+                        RichText::new("核心服务未回报（单机模式或刚启动）")
+                            .size(10.5)
+                            .color(DIM),
+                    );
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.small_button("重新生成 token").clicked() {
+                    self.config.web_token = crate::config::gen_token();
+                    self.save_config();
+                    self.apply_web();
+                    self.toast("token 已重新生成，旧链接立即失效", ACCENT);
+                }
+            });
+            ui.label(
+                RichText::new("关掉桌面窗口后浏览器仍可用；token 就是唯一凭证")
+                    .size(10.0)
+                    .color(DIM),
+            );
         }
 
         Self::section(ui, "快捷键");

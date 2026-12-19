@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -37,23 +37,186 @@ pub struct WebOptions {
     pub token: String,
 }
 
-struct AppState {
-    shared: Arc<Shared>,
-    service: Arc<Service>,
-    token: String,
-    started: Instant,
+/// 一个已经跑起来的网页服务。drop 即停（由核心服务持有）。
+pub struct WebHandle {
+    pub addr: SocketAddr,
+    pub port: u16,
+    pub token: String,
+    /// 最近一次收到浏览器请求的时间（用来判断"有没有人在用"）
+    pub last_hit: Arc<Mutex<Option<Instant>>>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    join: Option<std::thread::JoinHandle<()>>,
 }
 
+impl WebHandle {
+    /// 带 token 的完整访问地址（局域网时用本机 IP，不用 0.0.0.0）。
+    pub fn url(&self) -> String {
+        let host = if self.addr.ip().is_unspecified() {
+            local_ip().unwrap_or_else(|| "127.0.0.1".to_string())
+        } else {
+            self.addr.ip().to_string()
+        };
+        if self.token.is_empty() {
+            format!("http://{host}:{}/", self.port)
+        } else {
+            format!("http://{host}:{}/?t={}", self.port, self.token)
+        }
+    }
+
+    /// 最近 10 秒内有没有浏览器在请求（粗粒度"在用"指示）。
+    pub fn active(&self) -> bool {
+        self.last_hit
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|t| t.elapsed() < Duration::from_secs(10))
+            .unwrap_or(false)
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for WebHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// 谁在持有设备：核心服务自己，或独立 `--web` 进程里的总线/单机服务。
+#[derive(Clone)]
+pub enum WebDevice {
+    Core(Arc<crate::usb::UsbService>),
+    Client(Arc<Service>),
+}
+
+impl WebDevice {
+    fn refresh_devices(&self) {
+        match self {
+            WebDevice::Core(s) => s.refresh_devices(),
+            WebDevice::Client(s) => s.refresh_devices(),
+        }
+    }
+
+    fn set_connect(&self, on: bool) {
+        match self {
+            WebDevice::Core(s) => s.set_connect(on),
+            WebDevice::Client(s) => s.set_connect(on),
+        }
+    }
+}
+
+struct AppState {
+    shared: Arc<Shared>,
+    service: WebDevice,
+    token: String,
+    started: Instant,
+    last_hit: Arc<Mutex<Option<Instant>>>,
+}
+
+/// 在本进程里起一个网页服务（核心服务用）。
+///
+/// 同步返回：端口占用这类错误在启动阶段就能报出来，不会等到用户打开浏览器才发现。
+pub fn start(shared: Arc<Shared>, service: WebDevice, opts: WebOptions) -> Result<WebHandle> {
+    let addr: SocketAddr = format!("{}:{}", opts.host, opts.port)
+        .parse()
+        .with_context(|| format!("地址不合法：{}:{}", opts.host, opts.port))?;
+    // 先同步 bind：拿得到端口才算成功，错误能直接回给调用方
+    let std_listener = std::net::TcpListener::bind(addr)
+        .with_context(|| format!("端口 {port} 无法监听", port = opts.port))?;
+    std_listener
+        .set_nonblocking(true)
+        .context("无法设置监听为非阻塞")?;
+    let local = std_listener.local_addr()?;
+
+    let last_hit = Arc::new(Mutex::new(None));
+    let state = Arc::new(AppState {
+        shared,
+        service,
+        token: opts.token.clone(),
+        started: Instant::now(),
+        last_hit: Arc::clone(&last_hit),
+    });
+    let app = build_app(Arc::clone(&state));
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+    let join = std::thread::Builder::new()
+        .name("kvm-web".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("创建 tokio 运行时失败：{e}")));
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let listener = match tokio::net::TcpListener::from_std(std_listener) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("接管监听失败：{e}")));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(()));
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = stop_rx.await;
+                    })
+                    .await;
+            });
+        })
+        .context("无法创建网页服务线程")?;
+
+    match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => anyhow::bail!(e),
+        Err(e) => anyhow::bail!("网页服务启动超时：{e}"),
+    }
+
+    let handle = WebHandle {
+        addr: local,
+        port: local.port(),
+        token: opts.token,
+        last_hit,
+        stop: Some(stop_tx),
+        join: Some(join),
+    };
+    log::info!("网页服务已启动：{}", handle.url());
+    Ok(handle)
+}
+
+fn build_app(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/api/status", get(api_status))
+        .route("/api/devices", get(api_devices))
+        .with_state(state)
+}
+
+/// 独立进程模式：`--web --port 7788 [--token xxx]`。自己开设备（或连核心服务）。
 pub fn serve(opts: WebOptions) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("创建 tokio 运行时失败")?;
 
-    rt.block_on(async move { run(opts).await })
+    rt.block_on(async move { run_standalone(opts).await })
 }
 
-async fn run(opts: WebOptions) -> Result<()> {
+async fn run_standalone(opts: WebOptions) -> Result<()> {
     let shared = Arc::new(Shared::new(Arc::new(|| {})));
     let notify: crate::app::Notify = Arc::new(|| {});
     let service = Arc::new(Service::open(Arc::clone(&shared), notify)?);
@@ -69,9 +232,10 @@ async fn run(opts: WebOptions) -> Result<()> {
 
     let state = Arc::new(AppState {
         shared: Arc::clone(&shared),
-        service: Arc::clone(&service),
+        service: WebDevice::Client(Arc::clone(&service)),
         token: opts.token.clone(),
         started: Instant::now(),
+        last_hit: Arc::new(Mutex::new(None)),
     });
 
     let app = Router::new()
@@ -96,6 +260,17 @@ async fn run(opts: WebOptions) -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+/// 本机对外 IPv4（拿不到就回落到 127.0.0.1）。
+fn local_ip() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_unspecified() || ip.is_loopback() {
+        return None;
+    }
+    Some(ip.to_string())
 }
 
 /// 鉴权：token 为空时只允许本机；否则要求 `?t=` 或 `X-Token` 头。
@@ -143,6 +318,9 @@ async fn api_status(
 ) -> Response {
     if !authorized(&st, &q, &h) {
         return deny();
+    }
+    if let Ok(mut slot) = st.last_hit.lock() {
+        *slot = Some(Instant::now());
     }
     let report = st.shared.status();
     let switch = st.shared.switch();

@@ -78,6 +78,17 @@ fn list_devices_raw() -> Result<Vec<DeviceEntry>> {
 }
 
 /// 连接层共享状态：UI 直接读，后台线程写。
+/// 网页服务的对外状态（由核心服务写，其它端只读）。
+#[derive(Clone, Debug, Default)]
+pub struct WebInfo {
+    pub on: bool,
+    pub port: u16,
+    /// 带 token 的完整地址
+    pub url: String,
+    /// 启动失败的原因（端口被占等）
+    pub error: Option<String>,
+}
+
 pub struct Shared {
     pub connected: AtomicBool,
     pub status: Mutex<Option<StatusReport>>,
@@ -90,6 +101,8 @@ pub struct Shared {
     /// 枚举到的设备列表（由 USB 线程写，UI 只读）。
     pub devices: Mutex<Vec<DeviceEntry>>,
     pub devices_version: AtomicU64,
+    /// 网页服务状态（核心服务广播下来）。
+    pub web: Mutex<Option<WebInfo>>,
     notify: Notify,
 }
 
@@ -105,8 +118,22 @@ impl Shared {
             version: AtomicU64::new(0),
             devices: Mutex::new(Vec::new()),
             devices_version: AtomicU64::new(0),
+            web: Mutex::new(None),
             notify,
         }
+    }
+
+    /// 网页服务状态快照。
+    pub fn web_info(&self) -> Option<WebInfo> {
+        self.web.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_web_info(&self, info: Option<WebInfo>) {
+        if let Ok(mut slot) = self.web.lock() {
+            *slot = info;
+        }
+        self.version.fetch_add(1, Ordering::Relaxed);
+        (self.notify)();
     }
 
     pub fn log(&self, msg: impl Into<String>) {
@@ -773,6 +800,21 @@ impl Service {
         match self {
             Service::Local(s) => s.set_connect(on),
             Service::Bus(b) => b.set_connect(on),
+        }
+    }
+
+    /// 让核心服务按配置重启网页监听（GUI 里拨开关时调）。
+    pub fn web_restart(&self) -> bool {
+        match self {
+            Service::Local(_) => false,
+            Service::Bus(b) => b.web_action("restart"),
+        }
+    }
+
+    pub fn web_stop(&self) -> bool {
+        match self {
+            Service::Local(_) => false,
+            Service::Bus(b) => b.web_action("stop"),
         }
     }
 
