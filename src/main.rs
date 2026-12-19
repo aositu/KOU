@@ -509,11 +509,7 @@ impl ApplicationHandler<KvmEvent> for KvmApp {
         let egui_glow = egui_glow::EguiGlow::new(event_loop, Arc::clone(&gl), None, None, true);
         let ctx = egui_glow.egui_ctx.clone();
         install_fonts(&ctx);
-        ctx.set_visuals(egui::Visuals::dark());
-        ctx.all_styles_mut(|style| {
-            style.spacing.item_spacing = egui::vec2(6.0, 6.0);
-            style.spacing.button_padding = egui::vec2(8.0, 3.0);
-        });
+        app::apply_theme(&ctx);
 
         // egui 自己的重绘请求（动画等）
         let proxy_for_repaint = std::sync::Mutex::new(self.proxy.clone());
@@ -761,7 +757,12 @@ impl KvmApp {
         if let Some(gl) = &self.gl {
             unsafe {
                 use glow::HasContext as _;
-                gl.clear_color(0.07, 0.075, 0.09, 1.0);
+                // egui_glow 画完会留着 scissor，这里必须先关掉，
+                // 否则 gl.clear 只清最后一个裁剪矩形，窗口底部会残留“花屏”。
+                gl.disable(glow::SCISSOR_TEST);
+                let size = window.inner_size();
+                gl.viewport(0, 0, size.width as i32, size.height as i32);
+                gl.clear_color(0.063, 0.071, 0.086, 1.0);
                 gl.clear(glow::COLOR_BUFFER_BIT);
             }
         }

@@ -34,6 +34,54 @@ const WARN: Color32 = Color32::from_rgb(0xE6, 0xA2, 0x3C);
 const BAD: Color32 = Color32::from_rgb(0xE0, 0x5A, 0x5A);
 const DIM: Color32 = Color32::from_rgb(0x8A, 0x90, 0x99);
 
+// 配色（深色单色系，靠亮度分层）
+const BG: Color32 = Color32::from_rgb(0x10, 0x12, 0x16);
+const PANEL: Color32 = Color32::from_rgb(0x17, 0x1a, 0x1f);
+const CARD: Color32 = Color32::from_rgb(0x1e, 0x22, 0x28);
+const CARD_HI: Color32 = Color32::from_rgb(0x27, 0x2c, 0x34);
+const LINE: Color32 = Color32::from_rgb(0x2b, 0x31, 0x3a);
+const TEXT: Color32 = Color32::from_rgb(0xdd, 0xe3, 0xea);
+
+/// 全局主题：统一底色、圆角、间距、控件配色。
+pub fn apply_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.visuals = egui::Visuals::dark();
+    let v = &mut style.visuals;
+    v.panel_fill = BG;
+    v.window_fill = PANEL;
+    v.extreme_bg_color = Color32::from_rgb(0x0c, 0x0e, 0x11);
+    v.faint_bg_color = CARD;
+    v.override_text_color = Some(TEXT);
+    v.widgets.noninteractive.bg_fill = PANEL;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, LINE);
+    v.widgets.inactive.bg_fill = CARD;
+    v.widgets.inactive.weak_bg_fill = CARD;
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, LINE);
+    v.widgets.hovered.bg_fill = CARD_HI;
+    v.widgets.hovered.weak_bg_fill = CARD_HI;
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.6));
+    v.widgets.active.bg_fill = ACCENT.gamma_multiply(0.35);
+    v.widgets.active.weak_bg_fill = ACCENT.gamma_multiply(0.35);
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+    let r = egui::CornerRadius::same(7);
+    v.widgets.inactive.corner_radius = r;
+    v.widgets.hovered.corner_radius = r;
+    v.widgets.active.corner_radius = r;
+    v.widgets.open.corner_radius = r;
+    v.widgets.noninteractive.corner_radius = r;
+    v.selection.bg_fill = ACCENT.gamma_multiply(0.32);
+    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+    v.window_corner_radius = egui::CornerRadius::same(12);
+    v.window_stroke = egui::Stroke::new(1.0, LINE);
+    v.menu_corner_radius = egui::CornerRadius::same(8);
+    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+    style.spacing.button_padding = egui::vec2(10.0, 4.0);
+    style.spacing.interact_size.y = 26.0;
+    style.spacing.slider_width = 130.0;
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|s| *s = style.clone());
+}
+
 /// 鼠标绝对模式最小发送间隔（约 125Hz）。
 const MOUSE_SEND_INTERVAL: Duration = Duration::from_millis(8);
 /// 自动重连间隔。
@@ -949,6 +997,10 @@ impl App {
     pub fn paint(&mut self, ui: &mut egui::Ui, window: &Window) {
         self.text_focus = false;
         self.toolbar(ui, window);
+        // 全屏时把状态条让给画面
+        if !self.fullscreen {
+            self.status_bar(ui);
+        }
         if self.show_log {
             self.log_panel(ui);
         }
@@ -976,16 +1028,83 @@ impl App {
         // 只有真正吃文本的控件（多行输入框、可键入的数字框）才应该拦键盘。
     }
 
+    /// 状态胶囊：亮色描边小圆角块。
     fn status_badge(ui: &mut egui::Ui, text: &str, on: bool) {
-        let color = if on { ACCENT } else { Color32::from_rgb(0x4a, 0x4a, 0x4f) };
-        ui.label(RichText::new(text).size(12.0).color(color).strong());
+        let color = if on { ACCENT } else { Color32::from_rgb(0x6a, 0x72, 0x7c) };
+        let bg = if on {
+            ACCENT.gamma_multiply(0.15)
+        } else {
+            Color32::from_rgb(0x22, 0x26, 0x2d)
+        };
+        egui::Frame::NONE
+            .fill(bg)
+            .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.5)))
+            .corner_radius(egui::CornerRadius::same(9))
+            .inner_margin(egui::Margin::symmetric(7, 2))
+            .show(ui, |ui| {
+                ui.label(RichText::new(text).size(11.0).color(color).strong());
+            });
+    }
+
+    /// 三行式滑块：标签 + 右对齐数值 + 一条占满宽度的滑杆。侧栏窄时比默认 Slider 好读。
+    fn slider_line(
+        ui: &mut egui::Ui,
+        label: &str,
+        value: &mut f32,
+        range: std::ops::RangeInclusive<f32>,
+        unit: &str,
+        decimals: usize,
+    ) -> bool {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(label).size(11.0).color(DIM));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{:.*}{}", decimals, value, unit))
+                        .size(11.0)
+                        .color(TEXT)
+                        .monospace(),
+                );
+            });
+        });
+        ui.spacing_mut().slider_width = (ui.available_width() - 2.0).max(60.0);
+        ui.add(egui::Slider::new(value, range).show_value(false))
+            .changed()
+    }
+
+    /// 侧栏分区标题：小号强调色 + 一条细线，靠留白分组。
+    fn section(ui: &mut egui::Ui, title: &str) {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(3.0, 12.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 1.5, ACCENT);
+            ui.add_space(1.0);
+            ui.label(
+                RichText::new(title)
+                    .size(12.0)
+                    .strong()
+                    .color(Color32::from_rgb(0xc8, 0xd0, 0xd9)),
+            );
+            let rest = ui.available_width();
+            if rest > 12.0 {
+                let y = ui.cursor().top() + 6.0;
+                let x0 = ui.cursor().left();
+                ui.painter().hline(
+                    x0..=(x0 + rest),
+                    y,
+                    egui::Stroke::new(1.0, LINE),
+                );
+            }
+        });
+        ui.add_space(3.0);
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, window: &Window) {
         let st = self.shared.status();
         egui::Frame::NONE
-            .fill(Color32::from_rgb(0x1b, 0x1d, 0x21))
-            .inner_margin(egui::Margin::symmetric(10, 8))
+            .fill(PANEL)
+            .stroke(egui::Stroke::new(0.0, LINE))
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let connected = self.connected() && self.shared.is_connected();
@@ -994,8 +1113,18 @@ impl App {
                     } else {
                         (BAD, "未连接")
                     };
-                    ui.label(RichText::new("●").color(dot).size(14.0));
-                    ui.label(RichText::new(text).size(13.0).color(dot));
+                    egui::Frame::NONE
+                        .fill(dot.gamma_multiply(0.16))
+                        .stroke(egui::Stroke::new(1.0, dot.gamma_multiply(0.5)))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(9, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.label(RichText::new("●").color(dot).size(10.0));
+                                ui.label(RichText::new(text).size(12.0).color(dot).strong());
+                            });
+                        });
 
                     if connected {
                         if ui.button("断开").clicked() {
@@ -1052,9 +1181,10 @@ impl App {
                         .get(self.cam_sel)
                         .map(|c| c.display())
                         .unwrap_or_else(|| "未找到摄像头".into());
+                    let cam_short = short(cam_text.split('（').next().unwrap_or(&cam_text).trim(), 18);
                     egui::ComboBox::from_id_salt("camera")
-                        .selected_text(RichText::new(short(&cam_text, 34)).size(12.0))
-                        .width(220.0)
+                        .selected_text(RichText::new(cam_short).size(12.0))
+                        .width(200.0)
                         .show_ui(ui, |ui| {
                             for (i, cam) in self.cameras.iter().enumerate() {
                                 ui.selectable_value(&mut self.cam_sel, i, cam.display());
@@ -1112,6 +1242,79 @@ impl App {
             });
     }
 
+    /// 底部状态条：一眼看到画面参数、发包量、录制时长。
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("status")
+            .exact_size(26.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0x14, 0x16, 0x1b))
+                    .inner_margin(egui::Margin::symmetric(12, 3)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let connected = self.connected() && self.shared.is_connected();
+                    let (c, t) = if connected { (ACCENT, "链路正常") } else { (BAD, "未连接") };
+                    ui.label(RichText::new("●").size(9.0).color(c));
+                    ui.label(RichText::new(t).size(11.0).color(c));
+
+                    let (w, h, fps, frames) = match &self.video {
+                        Some(link) => {
+                            let (w, h) = link
+                                .shared
+                                .latest
+                                .lock()
+                                .ok()
+                                .and_then(|l| l.as_ref().map(|f| (f.width, f.height)))
+                                .unwrap_or((0, 0));
+                            (
+                                w,
+                                h,
+                                link.shared.fps.load(Ordering::Relaxed),
+                                link.shared.frames.load(Ordering::Relaxed),
+                            )
+                        }
+                        None => (0, 0, 0, 0),
+                    };
+                    if w > 0 {
+                        ui.label(
+                            RichText::new(format!("{w}×{h} · {fps} fps · 收 {frames} 帧"))
+                                .size(11.0)
+                                .color(DIM),
+                        );
+                    } else {
+                        ui.label(RichText::new("画面未开播").size(11.0).color(DIM));
+                    }
+                    if self.is_recording() {
+                        ui.label(
+                            RichText::new(format!("● REC {}", self.record_elapsed_text()))
+                                .size(11.0)
+                                .color(BAD)
+                                .strong(),
+                        );
+                    }
+                    let sent = self.shared.packets_sent();
+                    if sent > 0 {
+                        ui.label(
+                            RichText::new(format!("已发 {sent} 包")).size(11.0).color(DIM),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new("v0.1.0").size(10.0).color(DIM));
+                        let label = if self.show_log { "隐藏日志" } else { "调试日志" };
+                        if ui
+                            .add(egui::Button::new(RichText::new(label).size(11.0)).frame(false))
+                            .clicked()
+                        {
+                            self.show_log = !self.show_log;
+                        }
+                    });
+                });
+            });
+    }
+
     fn log_panel(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("debug-log")
             .resizable(true)
@@ -1144,7 +1347,12 @@ impl App {
     fn side_panel(&mut self, ui: &mut egui::Ui, window: &Window) {
         egui::Panel::right("side")
             .resizable(true)
-            .default_size(268.0)
+            .default_size(288.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(12, 2)),
+            )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -1157,8 +1365,7 @@ impl App {
     fn side_contents(&mut self, ui: &mut egui::Ui, window: &Window) {
         let connected = self.connected() && self.shared.is_connected();
 
-        ui.add_space(4.0);
-        ui.label(RichText::new("输入").strong().size(13.0));
+        Self::section(ui, "输入");
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.kbd_enabled, "键盘透传");
             ui.checkbox(&mut self.mouse_enabled, "鼠标透传");
@@ -1198,7 +1405,7 @@ impl App {
         ui.small("太短会被被控机的 HID 轮询漏掉（实测 5ms 全丢、40ms 稳定）");
 
         ui.add_space(6.0);
-        ui.label(RichText::new("鼠标模式").strong().size(13.0));
+        Self::section(ui, "鼠标模式");
         ui.horizontal(|ui| {
             let mut abs = !self.rel_mode;
             if ui.radio_value(&mut abs, true, "绝对").clicked() && self.rel_mode {
@@ -1225,8 +1432,7 @@ impl App {
             );
         }
 
-        ui.separator();
-        ui.label(RichText::new("特殊键").strong().size(13.0));
+        Self::section(ui, "特殊键");
         ui.label(
             RichText::new("Ctrl/Alt/Shift/Cmd 是开关式，点一下按下，再点一下松开")
                 .size(11.0)
@@ -1306,8 +1512,7 @@ impl App {
             }
         }
 
-        ui.separator();
-        ui.label(RichText::new("剪贴板").strong().size(13.0));
+        Self::section(ui, "剪贴板");
         ui.label(
             RichText::new("在被控机上逐字输入（仅 ASCII；中文请用被控机自带输入法）")
                 .size(11.0)
@@ -1338,8 +1543,7 @@ impl App {
             }
         });
 
-        ui.separator();
-        ui.label(RichText::new("USB 切换 / 供电").strong().size(13.0));
+        Self::section(ui, "USB 切换 / 供电");
         ui.horizontal_wrapped(|ui| {
             for (label, sub) in [
                 ("上位机", SWITCH_MASTER),
@@ -1377,8 +1581,7 @@ impl App {
             }
         }
 
-        ui.separator();
-        ui.label(RichText::new("MCU 指示灯").strong().size(13.0));
+        Self::section(ui, "MCU 指示灯");
         ui.horizontal(|ui| {
             ui.color_edit_button_srgb(&mut self.rgb);
             if ui
@@ -1392,8 +1595,7 @@ impl App {
             }
         });
 
-        ui.separator();
-        ui.label(RichText::new("截图与录制").strong().size(13.0));
+        Self::section(ui, "截图与录制");
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(self.video.is_some(), egui::Button::new("截图"))
@@ -1441,17 +1643,11 @@ impl App {
             self.config.record_fps = fps;
             self.save_config();
         }
-        let mut mbps = self.config.record_mbps;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("码率").size(11.0).color(DIM));
-            if ui
-                .add(egui::Slider::new(&mut mbps, 2..=40).suffix(" Mbps").show_value(true))
-                .changed()
-            {
-                self.config.record_mbps = mbps;
-                self.save_config();
-            }
-        });
+        let mut mbps = self.config.record_mbps as f32;
+        if Self::slider_line(ui, "码率", &mut mbps, 2.0..=40.0, " Mbps", 0) {
+            self.config.record_mbps = mbps.round().clamp(4.0, 40.0) as u32;
+            self.save_config();
+        }
         let mut rec_audio = self.config.record_audio;
         if ui
             .checkbox(&mut rec_audio, "录制时收录被控机声音")
@@ -1483,8 +1679,7 @@ impl App {
             });
         }
 
-        ui.add_space(4.0);
-        ui.label(RichText::new("声音（被控机 → 本机）").strong().size(13.0));
+        Self::section(ui, "声音（被控机 → 本机）");
         let mut audio_on = self.config.audio_enabled;
         if ui.checkbox(&mut audio_on, "播放被控机声音").changed() {
             self.config.audio_enabled = audio_on;
@@ -1508,26 +1703,15 @@ impl App {
             _ => {}
         }
         let mut vol = self.config.audio_volume;
-        if ui
-            .add(egui::Slider::new(&mut vol, 0.0..=2.0).text("音量").fixed_decimals(2))
-            .changed()
-        {
+        if Self::slider_line(ui, "音量", &mut vol, 0.0..=2.0, "×", 2) {
             self.config.audio_volume = vol;
         }
-        let mut off = self.config.audio_offset_ms;
-        if ui
-            .add(
-                egui::Slider::new(&mut off, -300..=300)
-                    .text("音画偏移 ms")
-                    .suffix(" ms"),
-            )
-            .on_hover_text("口型对不上就调这个：正数=声音更晚")
-            .changed()
-        {
-            self.config.audio_offset_ms = off;
+        let mut off = self.config.audio_offset_ms as f32;
+        if Self::slider_line(ui, "音画偏移（正=声音更晚）", &mut off, -300.0..=300.0, " ms", 0) {
+            self.config.audio_offset_ms = off.round() as i32;
         }
 
-        ui.separator();
+        Self::section(ui, "启动与画面");
         ui.checkbox(&mut self.show_log, "显示调试日志");
         ui.checkbox(&mut self.auto_connect, "自动连接 / 断线重连");
         if ui
@@ -1538,7 +1722,7 @@ impl App {
         }
         ui.checkbox(&mut self.stretch, "视频拉伸铺满（不等比）");
 
-        ui.separator();
+        ui.add_space(2.0);
         let stats = self
             .video
             .as_ref()
@@ -1556,14 +1740,20 @@ impl App {
             ui.label(RichText::new(short(&err, 120)).size(11.0).color(BAD));
         }
 
-        ui.separator();
-        ui.label(RichText::new("快捷键").strong().size(12.0));
-        for line in [
-            "Esc      退出相对模式",
-            "Ctrl+Shift+F  全屏切换",
-            "Ctrl+Shift+L  显示/隐藏日志",
+        Self::section(ui, "快捷键");
+        for (key, what) in [
+            ("Cmd+Shift+S", "截图"),
+            ("Cmd+Shift+R", "开始 / 停止录制"),
+            ("Cmd+Shift+F", "全屏切换"),
+            ("Cmd+Shift+L", "显示 / 隐藏日志"),
+            ("Esc", "退出相对模式"),
         ] {
-            ui.label(RichText::new(line).size(11.0).monospace().color(DIM));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(key).size(10.5).monospace().color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(what).size(10.5).color(DIM));
+                });
+            });
         }
         if self.ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.rel_mode {
             self.exit_relative();
@@ -1603,15 +1793,23 @@ impl App {
                 egui::Image::from_texture(egui::load::SizedTexture::new(tex.id(), egui::vec2(w, h)))
                     .paint_at(ui, img_rect);
             } else {
+                let (title, hint) = if self.video.is_some() {
+                    ("正在等待第一帧…", "采集卡已开播，稍等 1～2 秒")
+                } else {
+                    ("画面未开播", "在顶部选择摄像头后点「开播」")
+                };
                 ui.painter().text(
-                    rect.center(),
+                    rect.center() - egui::vec2(0.0, 13.0),
                     egui::Align2::CENTER_CENTER,
-                    if self.video.is_some() {
-                        "正在等待第一帧…"
-                    } else {
-                        "视频未启动\n在顶部工具条选择摄像头后点「开播」"
-                    },
-                    egui::FontId::proportional(15.0),
+                    title,
+                    egui::FontId::proportional(18.0),
+                    Color32::from_rgb(0x76, 0x80, 0x8c),
+                );
+                ui.painter().text(
+                    rect.center() + egui::vec2(0.0, 14.0),
+                    egui::Align2::CENTER_CENTER,
+                    hint,
+                    egui::FontId::proportional(12.0),
                     DIM,
                 );
             }
