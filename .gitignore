@@ -1,3 +1,7 @@
 /target
 /dist
 .DS_Store
+# 自签证书私钥，绝不能进仓库
+/macos-signing/*.key
+/macos-signing/*.p12
+/macos-signing/p12pass.txt

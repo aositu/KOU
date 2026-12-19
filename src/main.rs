@@ -16,6 +16,7 @@ mod audio;
 mod config;
 mod input;
 mod keymap;
+mod mcp;
 mod offmain;
 mod protocol;
 mod record;
@@ -42,6 +43,9 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--probe") {
         return usb::probe();
+    }
+    if args.iter().any(|a| a == "--mcp") {
+        return mcp::serve();
     }
     if args.iter().any(|a| a == "--record-test") {
         let secs = args
@@ -138,6 +142,7 @@ fn print_help() {
   {bin} --audio-probe    打开采集卡的 UAC 输入 3 秒，看能否收到被控机声音
   {bin} --shot-once      取一帧存 PNG（验证截图链路，不开窗口）
   {bin} --record-test N  录 N 秒视频（验证硬编链路，默认 5 秒）
+  {bin} --mcp            MCP 服务端（stdio JSON-RPC，给 AI 客户端接）
   {bin} -V, --version  版本
   {bin} -h, --help     本帮助
 

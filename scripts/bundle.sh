@@ -29,8 +29,16 @@ if [[ -f "$FONT_SRC" ]]; then
   cp "$FONT_SRC" "$APP/Contents/Resources/fonts/cjk.ttf"
 fi
 
-echo "==> ad-hoc 签名"
-codesign --force --deep --sign - --timestamp=none "$APP" >/dev/null
+# 签名：有自签证书就用它（TCC 授权绑定 identifier + 证书，重打包不用重新授权）；
+# 没有就退回 ad-hoc（每次重编译 cdhash 变，相机/麦克风权限会重新问）。
+SIGN_ID="${KVM_SIGN_ID:-KVM Card Mini Self Signed}"
+if security find-identity -v -p codesigning 2>/dev/null | grep -qF "$SIGN_ID"; then
+  echo "==> signed with: $SIGN_ID"
+  codesign --force --deep --sign "$SIGN_ID" --timestamp=none "$APP" >/dev/null
+else
+  echo "==> ad-hoc signed (identity not found, TCC will ask again after rebuild)"
+  codesign --force --deep --sign - --timestamp=none "$APP" >/dev/null
+fi
 
 echo "==> 完成：$APP"
 du -sh "$APP"

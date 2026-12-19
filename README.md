@@ -42,6 +42,45 @@
 - **只存在于「被控机 → 本机」方向**：CH582F 没有 UAC gadget 也没有 I2S，卡本身发不出声音回给被控机，
   这是硬件限制，不是软件没做。
 
+## MCP：让 AI 直接操作这台 KVM
+
+`--mcp` 起一个 **stdio + 换行分隔 JSON-RPC 2.0** 的 MCP 服务端（协议版本 `2024-11-05`），
+Claude Desktop / 各种 Agent 客户端都能直接接：
+
+```json
+{
+  "mcpServers": {
+    "kvm-card-mini": {
+      "command": "/Users/<你>/.../dist/KVM Card Mini.app/Contents/MacOS/kvm-card-mini",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+用 `.app` 里的这份二进制启动，才继承已经授予过的相机权限（截图/画面要用相机）。
+
+12 个工具：
+
+| 工具 | 作用 |
+| --- | --- |
+| `kvm_status` | 连接、USB 切换、MCU 状态位、视频流、光标位置 |
+| `kvm_key` | 按组合键：`enter`、`f2`、`ctrl+alt+del`、`win+r` … |
+| `kvm_type` | 逐字输入 ASCII（中文跳过，看被控机输入法） |
+| `kvm_mouse_move` / `click` / `scroll` | 绝对定位 0..1（不依赖被控机分辨率）、点击、滚轮 |
+| `kvm_screenshot` | 抓一帧返回 PNG（MCP image content）+ 落盘 |
+| `kvm_video` | 开/关/查画面流 |
+| `kvm_usb_switch` | `host` / `target` / `off` / `query` |
+| `kvm_reset` | MCU 软复位 |
+| `kvm_devices` | 列出 KVM 卡与所有 UVC 设备 |
+| `kvm_logs` | 最近日志（排查“为什么没反应”） |
+
+注意：**HID 设备是独占的**，`--mcp` 进程与 GUI 不能同时开；要 GUI 关掉再起 MCP。
+
+实测（本机，MCP 客户端驱动）：`initialize` / `tools/list`(12) / `kvm_status`（connected=true、
+mcu.ready=true）/ `kvm_key ctrl+alt+del` / `kvm_mouse_move` / `kvm_devices`（列出 ast-kvm）/
+`kvm_screenshot`（1920×1080 PNG 144 KB，落盘 `~/Pictures/KVM Card Mini`）全部通过。
+
 ## 为什么用 hidapi 而不是 libusb
 
 这是这个移植最关键的一处踩坑：
@@ -129,6 +168,13 @@ src/offmain.rs   临时线程跑 AVFoundation 查询的小工具
 examples/        hid_probe / cam_formats / cam_bench（探查用）
 scripts/bundle.sh, resources/Info.plist
 ```
+
+## ISO 启动：这张卡做不到
+
+想「本机挂个 ISO，让被控机从它启动装系统」是做不到的：被控机那侧唯一的 USB 设备是
+CH582F 的 HID 复合设备，没有大容量存储描述符，`0x6F` 只是 GPIO 切换数据线，不是数据通道。
+能落地的三条路（网络 PXE、外挂树莓派做 USB gadget、换带 gadget 的卡）见
+[`docs/ISO启动可行性.md`](docs/ISO启动可行性.md)。
 
 ## 已知限制
 
