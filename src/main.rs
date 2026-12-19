@@ -12,10 +12,15 @@
 //!   kvm-card-mini --help      帮助
 
 mod app;
+mod audio;
+mod config;
 mod input;
 mod keymap;
 mod offmain;
 mod protocol;
+mod record;
+mod record_audio;
+mod shot;
 mod usb;
 mod video;
 
@@ -37,6 +42,21 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--probe") {
         return usb::probe();
+    }
+    if args.iter().any(|a| a == "--record-test") {
+        let secs = args
+            .iter()
+            .position(|a| a == "--record-test")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(5);
+        return record_test(secs);
+    }
+    if args.iter().any(|a| a == "--shot-once") {
+        return shot_once();
+    }
+    if args.iter().any(|a| a == "--audio-probe") {
+        return audio_probe();
     }
     if args.iter().any(|a| a == "--selftest-input") {
         return usb::selftest_input();
@@ -115,6 +135,9 @@ fn print_help() {
   {bin} --probe        命令行自检：USB 描述符、读状态应答、USB 切换状态
   {bin} --probe-camera 列出系统摄像头（只枚举，不打开，不需要相机权限）
   {bin} --selftest-input 真发一遍键鼠报文（验证卡是否接受写入）
+  {bin} --audio-probe    打开采集卡的 UAC 输入 3 秒，看能否收到被控机声音
+  {bin} --shot-once      取一帧存 PNG（验证截图链路，不开窗口）
+  {bin} --record-test N  录 N 秒视频（验证硬编链路，默认 5 秒）
   {bin} -V, --version  版本
   {bin} -h, --help     本帮助
 
@@ -133,6 +156,163 @@ fn print_help() {
             .next()
             .unwrap_or_else(|| "kvm-card-mini".into()),
     );
+}
+
+/// `--record-test <秒>`：录一段视频，验证 AVAssetWriter 通路。
+fn record_test(secs: u64) -> Result<()> {
+    let cfg = config::Config::load();
+    println!("== 录制自检（{secs} 秒）==");
+    let cams = video::list_cameras()?;
+    let Some(cam) = cams
+        .iter()
+        .find(|c| c.likely_uvc)
+        .or_else(|| cams.first())
+        .cloned()
+    else {
+        println!("  没有找到摄像头");
+        return Ok(());
+    };
+    let notify: crate::app::Notify = Arc::new(|| {});
+    let link = video::VideoLink::start(cam, notify)?;
+    // 等第一帧，拿到真实分辨率
+    let mut first = None;
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(f) = link.shared.take() {
+            first = Some(f);
+            break;
+        }
+    }
+    let Some(frame) = first else {
+        println!("  4 秒内没有帧，放弃");
+        return Ok(());
+    };
+    println!("  分辨率 {}x{}", frame.width, frame.height);
+    let mut rec = record::Recorder::start(
+        &cfg.record_dir,
+        frame.width,
+        frame.height,
+        cfg.record_fps,
+        cfg.record_mbps,
+        true,
+    )?;
+    rec.push(&frame)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    let mut last_seq = frame.seq;
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(8));
+        if let Some(f) = link.shared.take() {
+            if f.seq != last_seq {
+                last_seq = f.seq;
+                rec.push(&f)?;
+            }
+        }
+    }
+    let frames = rec.frames();
+    let dropped = rec.dropped();
+    let ablk = rec.audio_blocks();
+    if let Some(note) = rec.audio_note() {
+        println!("  音频：{note}");
+    } else {
+        println!("  音频块：{ablk}");
+    }
+    match rec.finish() {
+        Ok(path) => {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "  ✓ 已保存 {}（{:.2} MB，写入 {frames} 帧，丢 {dropped} 帧）",
+                path.display(),
+                size as f64 / 1_048_576.0
+            );
+            if frames == 0 {
+                println!("  ✗ 一帧都没写进去");
+            }
+        }
+        Err(e) => println!("  ✗ 收尾失败：{e:#}"),
+    }
+    Ok(())
+}
+
+/// `--shot-once`：开一次相机取一帧，按配置的截图目录落 PNG（验证截图链路）。
+fn shot_once() -> Result<()> {
+    let cfg = config::Config::load();
+    println!("== 截图自检 ==");
+    let cams = video::list_cameras()?;
+    let Some(cam) = cams
+        .iter()
+        .find(|c| c.likely_uvc)
+        .or_else(|| cams.first())
+        .cloned()
+    else {
+        println!("  没有找到摄像头");
+        return Ok(());
+    };
+    println!("  打开：{}", cam.display());
+    let notify: crate::app::Notify = Arc::new(|| {});
+    let link = video::VideoLink::start(cam, notify)?;
+    let mut waited = Duration::ZERO;
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        waited += Duration::from_millis(200);
+        if let Some(frame) = link.shared.take() {
+            match shot::save(&frame, &cfg.shot_dir) {
+                Ok(s) => println!(
+                    "  ✓ 已保存 {}（{}x{}，{:.1} KB）",
+                    s.path.display(),
+                    s.width,
+                    s.height,
+                    s.bytes as f64 / 1024.0
+                ),
+                Err(e) => println!("  ✗ 保存失败：{e:#}"),
+            }
+            break;
+        }
+        if waited > Duration::from_secs(8) {
+            println!("  ✗ 8 秒内没拿到帧：{}", link.shared.error().unwrap_or_default());
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// `--audio-probe`：打开 `ast-kvm` 的 UAC 输入 3 秒，看能不能收到声音。
+fn audio_probe() -> Result<()> {
+    println!("== 音频自检（3 秒）==");
+    match audio::AudioLink::start("ast-kvm", 1.0, 80) {
+        Ok(link) => {
+            println!(
+                "  输入设备：{}    输出：{}Hz / {}ch",
+                link.device_name,
+                link.shared.sample_rate(),
+                link.shared.channels()
+            );
+            let mut peak = 0f32;
+            for i in 1..=12 {
+                std::thread::sleep(Duration::from_millis(250));
+                let level = link.shared.level();
+                peak = peak.max(level);
+                let (chunks, dropped) = link.shared.stats();
+                println!(
+                    "  {:>4}ms  块={chunks:<5} 丢弃={dropped:<4} 瞬时电平={:.3}",
+                    i * 250,
+                    level
+                );
+            }
+            let (chunks, _) = link.shared.stats();
+            if chunks == 0 {
+                println!("  ✗ 一帧音频都没收到：检查采集卡 UAC 是否被系统识别，或被控机是否把声音输出到 HDMI");
+            } else if peak < 0.001 {
+                println!("  ⚠ 收到 {chunks} 块但电平几乎为 0：被控机此时没有出声，或 HDMI 音频是静音的");
+            } else {
+                println!("  ✓ 收到 {chunks} 块音频，峰值 {peak:.3}");
+            }
+            if let Some(e) = link.shared.error() {
+                println!("  错误：{e}");
+            }
+        }
+        Err(e) => println!("  启动失败：{e:#}"),
+    }
+    Ok(())
 }
 
 fn probe_camera() -> Result<()> {
@@ -382,7 +562,7 @@ impl ApplicationHandler<KvmEvent> for KvmApp {
     ) {
         // 快捷键先处理（要抢在转发给被控机之前）
         if let WindowEvent::KeyboardInput { event: key, .. } = &event {
-            if key.state == ElementState::Pressed {
+            if key.state == ElementState::Pressed && !key.repeat {
                 if let PhysicalKey::Code(code) = key.physical_key {
                     if self.handle_hotkey(code) {
                         return;
@@ -518,6 +698,18 @@ impl KvmApp {
                 KeyCode::KeyL => {
                     if let Some(app) = self.app.as_mut() {
                         app.toggle_log_panel();
+                    }
+                    return true;
+                }
+                KeyCode::KeyS => {
+                    if let Some(app) = self.app.as_mut() {
+                        app.take_shot();
+                    }
+                    return true;
+                }
+                KeyCode::KeyR => {
+                    if let Some(app) = self.app.as_mut() {
+                        app.toggle_recording();
                     }
                     return true;
                 }

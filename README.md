@@ -21,7 +21,26 @@
 | USB 切换 | 上位机 / 被控机 / 断电悬空 / 查询 四种状态 |
 | MCU 指示灯 | 写 WS2812B 的 RGB（`0x05`） |
 | 状态位 | 轮询 `0x03`，显示就绪、USB1、USB2、键盘活动、鼠标活动、Num/Caps/Scroll |
+| 截图 | `Cmd/Ctrl+Shift+S`，存 PNG 到截图目录（默认 `~/Pictures/KVM Card Mini`）并复制到剪贴板 |
+| 录制 | H.264 硬编 + AAC 有声，1080p@60 实测零丢帧；`Cmd/Ctrl+Shift+R` 开始/停止，存录制目录（默认 `~/Movies/KVM Card Mini`） |
+| 声音 | 播放被控机 HDMI 声音（cpal，48 kHz）；录制时同源混流，音画用同一条时间轴 |
 | 全屏 / 日志面板 | `Cmd/Ctrl+Shift+F` 全屏，`Cmd/Ctrl+Shift+L` 调试日志 |
+
+### 截图 / 录制 / 声音
+
+![录制中](docs/screenshot-recording.png)
+
+- **截图**：工具栏「截图」或 `Cmd+Shift+S`。走当前已解码的帧直接写出 PNG，同时进剪贴板。
+- **录制**：工具栏「⏺ 录制」。视频用 `AVAssetWriter` + VideoToolbox 硬编 H.264，
+  PTS 按帧真实到达时刻写（不假设固定帧率，掉帧也不会让时间轴漂）；音频用一条独立的
+  `AVCaptureAudioDataOutput` 采采集卡 HDMI 音轨，AAC 48 kHz 双声道 128 kbps，混进同一个 MP4。
+- **音画同步的坑**：音频 `CMSampleBuffer` 的时间戳来自媒体设备时钟（绝对值巨大），视频帧用的是
+  `CACurrentMediaTime()`。做法是把音频首块的时间戳当媒体轴原点、同时记下那一刻的 host 时间，
+  视频帧 PTS 用 `原点 + (host − 首块 host)` 换算，两条轨才落在同一条轴。只做一次，录制期间不漂。
+- **参数**：侧栏可选 30/60 fps、2–40 Mbps、是否收录声音；录制中改参数下次录制生效。
+  剩余磁盘 < 2 GB 拒绝开始。截图/录像目录都能在侧栏里改。
+- **只存在于「被控机 → 本机」方向**：CH582F 没有 UAC gadget 也没有 I2S，卡本身发不出声音回给被控机，
+  这是硬件限制，不是软件没做。
 
 ## 为什么用 hidapi 而不是 libusb
 
@@ -101,6 +120,11 @@ src/video.rs     nokhwa 采集线程、格式协商、纯 Rust 解码、坐标�
 src/protocol.rs  10 字节报文打包/解析 + 单测
 src/keymap.rs    egui Key → HID 键码，字符 → HID 键码 + 单测
 src/input.rs     6KRO 键盘状态机、绝对/相对鼠标状态机 + 单测
+src/config.rs    配置持久化（目录、音频、录制参数）+ 目录选择
+src/shot.rs      截图落盘 + 剪贴板
+src/audio.rs     cpal 播放被控机声音 + 线性重采样
+src/record.rs    AVAssetWriter 硬编录制（视频轨 + 音频轨混流）
+src/record_audio.rs  AVCaptureAudioDataOutput 采集 + 时间轴对齐
 src/offmain.rs   临时线程跑 AVFoundation 查询的小工具
 examples/        hid_probe / cam_formats / cam_bench（探查用）
 scripts/bundle.sh, resources/Info.plist
@@ -113,6 +137,8 @@ scripts/bundle.sh, resources/Info.plist
 - 键鼠是否真的落到被控机，取决于 USB2 侧有没有插一台电脑并正常枚举出这对 HID 设备；
   `--selftest-input` 只能证明「卡收下了报文」。
 - 应用是 ad-hoc 签名、未公证，首次打开请右键 → 打开，或 `xattr -dr com.apple.quarantine`。
+- 录制只能到 1080p：这张采集卡的 `AVCaptureDevice.formats` 最大就是 1920×1080（22 个格式全查过），
+  4K 是硬件不支持，和软件无关。
 - 只在 macOS 14/15（Apple Silicon + Intel 通用构建）实测，未在更老系统验证。
 
 ## 与参考项目的关系

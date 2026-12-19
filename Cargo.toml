@@ -19,6 +19,19 @@ egui_glow = { version = "0.38", features = ["winit", "clipboard", "links"] }
 log = "0.4"
 env_logger = "0.11"
 hidapi = "2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+cpal = "0.18.2"
+rfd = "0.18.0"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3.2", features = ["NSURL", "NSString", "NSDictionary", "NSError", "NSObject", "NSData", "NSValue", "NSArray"] }
+objc2-av-foundation = { version = "0.3.2", features = ["AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVAsset", "AVCaptureSession", "AVCaptureAudioDataOutput", "AVCaptureOutput", "AVCaptureInput", "AVCaptureDevice", "AVCaptureOutputBase", "dispatch2", "objc2-core-video", "objc2-core-media"] }
+objc2-core-video = { version = "0.3.2", features = ["CVPixelBuffer", "CVPixelBufferPool", "CVBuffer", "CVImageBuffer", "CVReturn", "CVBase"] }
+objc2-core-media = { version = "0.3.2", features = ["CMSampleBuffer", "CMTime", "CMFormatDescription", "CMBlockBuffer", "CMBase"] }
+objc2-quartz-core = { version = "0.3.2", features = ["CABase"] }
+block2 = "0.6"
+dispatch2 = "0.3"
 
 [profile.release]
 opt-level = 3

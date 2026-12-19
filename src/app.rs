@@ -19,9 +19,13 @@ use egui::{Color32, RichText};
 use winit::keyboard::KeyCode;
 use winit::window::Window;
 
+use crate::audio::AudioLink;
+use crate::config::{self, Config};
 use crate::input::{self, KeyboardState, MouseState};
 use crate::keymap::{char_usage, modifier_bit};
 use crate::protocol::*;
+use crate::record::Recorder;
+use crate::shot;
 use crate::usb::{DeviceEntry, Shared, UsbService};
 use crate::video::{self, CameraEntry, VideoLink};
 
@@ -37,6 +41,13 @@ const RECONNECT_INTERVAL: Duration = Duration::from_millis(1500);
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
+/// 要改哪个保存目录。
+#[derive(Clone, Copy)]
+enum WhichDir {
+    Shot,
+    Record,
+}
+
 pub struct App {
     ctx: egui::Context,
     notify: Notify,
@@ -46,6 +57,10 @@ pub struct App {
     service: Option<UsbService>,
     pub devices: Vec<DeviceEntry>,
     pub auto_connect: bool,
+    /// 启动时刻（自动开播用）。
+    started: Instant,
+    /// 还等着自动开播（用户手动停止后就不再自动开）。
+    auto_video_pending: bool,
     next_reconnect: Option<Instant>,
 
     // —— 视频 ——
@@ -69,6 +84,13 @@ pub struct App {
     last_rel_flush: Instant,
     held_mods: u8,
 
+    // —— 记录 ——
+    pub config: Config,
+    audio: Option<AudioLink>,
+    next_audio_try: Option<Instant>,
+    recorder: Option<Recorder>,
+    last_recorded_seq: u64,
+
     // —— 界面 ——
     clipboard: String,
     rgb: [u8; 3],
@@ -85,6 +107,7 @@ pub struct App {
 impl App {
     pub fn new(ctx: egui::Context, shared: Arc<Shared>, notify: Notify) -> Self {
         // USB 服务线程必须在 UI 线程之外常驻（见 usb.rs 里 UsbService 的说明）
+        let config = Config::load();
         let service = match UsbService::start(Arc::clone(&shared)) {
             Ok(s) => Some(s),
             Err(e) => {
@@ -99,6 +122,8 @@ impl App {
             service,
             devices: Vec::new(),
             auto_connect: true,
+            started: Instant::now(),
+            auto_video_pending: true,
             next_reconnect: None,
             video: None,
             cameras: Vec::new(),
@@ -117,6 +142,11 @@ impl App {
             last_abs_send: Instant::now() - MOUSE_SEND_INTERVAL,
             last_rel_flush: Instant::now(),
             held_mods: 0,
+            config,
+            audio: None,
+            next_audio_try: None,
+            recorder: None,
+            last_recorded_seq: 0,
             clipboard: String::new(),
             rgb: [0x20, 0xC0, 0x80],
             show_log: false,
@@ -205,6 +235,258 @@ impl App {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
+    pub fn save_config(&mut self) {
+        if let Err(e) = self.config.save() {
+            self.shared.log(format!("保存配置失败：{e}"));
+        }
+    }
+
+    // ================= 截图 =================
+
+    /// 截当前画面：落 PNG + 放进剪贴板。
+    pub fn take_shot(&mut self) {
+        let Some(link) = &self.video else {
+            self.toast("还没有画面，先开播再截", WARN);
+            return;
+        };
+        let Some(frame) = link.shared.take() else {
+            self.toast("还没收到帧，稍等一下", WARN);
+            return;
+        };
+        let dir = self.config.shot_dir.clone();
+        match shot::save(&frame, &dir) {
+            Ok(s) => {
+                shot::to_clipboard(&self.ctx, &frame);
+                let name = s
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| s.path.display().to_string());
+                self.shared.log(format!(
+                    "截图已保存：{}（{}x{}，{:.1} KB）",
+                    s.path.display(),
+                    s.width,
+                    s.height,
+                    s.bytes as f64 / 1024.0
+                ));
+                self.toast(format!("已截图 {name}"), ACCENT);
+            }
+            Err(e) => {
+                self.shared.log(format!("截图失败：{e:#}"));
+                self.toast(format!("截图失败：{e}"), BAD);
+            }
+        }
+    }
+
+    /// 选目录；不可写就拒掉并保留原目录。
+    fn pick_and_set(&mut self, which: WhichDir) {
+        let (cur, title) = match which {
+            WhichDir::Shot => (self.config.shot_dir.clone(), "选择截图保存目录"),
+            WhichDir::Record => (self.config.record_dir.clone(), "选择录像保存目录"),
+        };
+        let Some(dir) = config::pick_dir(&cur, title) else {
+            return;
+        };
+        match config::ensure_dir(&dir) {
+            Ok(()) => {
+                match which {
+                    WhichDir::Shot => self.config.shot_dir = dir.clone(),
+                    WhichDir::Record => self.config.record_dir = dir.clone(),
+                }
+                self.save_config();
+                self.shared.log(format!("目录已改为 {}", dir.display()));
+                self.toast("目录已更新", ACCENT);
+            }
+            Err(e) => {
+                self.shared.log(format!("目录不可用：{e}"));
+                self.toast("这个目录不可写，已保留原目录", BAD);
+            }
+        }
+    }
+
+    // ================= 音频 =================
+
+    fn ensure_audio(&mut self) {
+        if !self.config.audio_enabled {
+            if self.audio.take().is_some() {
+                self.shared.log("音频已关闭");
+            }
+            return;
+        }
+        if self.audio.is_some() {
+            return;
+        }
+        if let Some(at) = self.next_audio_try {
+            if Instant::now() < at {
+                return;
+            }
+        }
+        match AudioLink::start(
+            &self.config.audio_device,
+            self.config.audio_volume,
+            self.config.audio_offset_ms,
+        ) {
+            Ok(link) => {
+                self.shared.log(format!(
+                    "音频已启动：{} → {}Hz/{}ch（音画偏移 {}ms）",
+                    link.device_name,
+                    link.shared.sample_rate(),
+                    link.shared.channels(),
+                    self.config.audio_offset_ms
+                ));
+                self.audio = Some(link);
+                self.next_audio_try = None;
+            }
+            Err(e) => {
+                self.shared.log(format!("音频未启动：{e:#}"));
+                self.toast("没有取到被控机声音，见日志", WARN);
+                self.next_audio_try = Some(Instant::now() + Duration::from_secs(5));
+            }
+        }
+    }
+
+    /// 设置变更后立刻作用到正在跑的音频链路上。
+    fn apply_audio_settings(&mut self) {
+        let (vol, offset, on) = (
+            self.config.audio_volume,
+            self.config.audio_offset_ms,
+            self.config.audio_enabled,
+        );
+        if let Some(a) = &self.audio {
+            a.shared.set_volume(vol);
+            a.shared.set_offset_ms(offset);
+            a.shared.set_enabled(on);
+        }
+    }
+
+    // ================= 录制 =================
+
+    pub fn record_elapsed_text(&self) -> String {
+        let secs = self
+            .recorder
+            .as_ref()
+            .map(|r| r.elapsed().max(0.0) as u64)
+            .unwrap_or(0);
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recorder.is_some()
+    }
+
+    /// 录制中每帧调用：把最新画面喂给编码器。
+    fn drive_recording(&mut self) {
+        let Some(rec) = self.recorder.as_mut() else {
+            return;
+        };
+        let Some(link) = &self.video else {
+            return;
+        };
+        if let Some(frame) = link.shared.take() {
+            if frame.seq == self.last_recorded_seq {
+                return;
+            }
+            self.last_recorded_seq = frame.seq;
+            if let Err(e) = rec.push(&frame) {
+                let msg = format!("{e:#}");
+                self.shared.log(format!("录制出错：{msg}"));
+                if let Some(rec) = self.recorder.take() {
+                    rec.abort();
+                }
+                self.toast("录制已中止，见日志", BAD);
+            }
+        }
+    }
+
+    pub fn toggle_recording(&mut self) {
+        if self.is_recording() {
+            self.stop_recording();
+        } else {
+            self.start_recording();
+        }
+    }
+
+    pub fn start_recording(&mut self) {
+        if self.is_recording() {
+            return;
+        }
+        let Some(link) = &self.video else {
+            self.toast("先开播再录", WARN);
+            return;
+        };
+        let Some(frame) = link.shared.take() else {
+            self.toast("还没收到帧，稍等一下", WARN);
+            return;
+        };
+        let dir = self.config.record_dir.clone();
+        if let Some(free) = free_space_gb(&dir) {
+            if free < 2.0 {
+                self.shared.log(format!("磁盘剩余 {free:.1} GB，不够录"));
+                self.toast("磁盘剩余不足 2 GB，请先清理或换目录", BAD);
+                return;
+            }
+        }
+        match Recorder::start(
+            &dir,
+            frame.width,
+            frame.height,
+            self.config.record_fps,
+            self.config.record_mbps,
+            self.config.record_audio,
+        ) {
+            Ok(mut rec) => {
+                let note = rec.audio_note().map(|s| s.to_string());
+                let _ = rec.push(&frame);
+                self.last_recorded_seq = frame.seq;
+                self.shared.log(format!(
+                    "开始录制：{}（{}x{}，{}fps，{}Mbps）",
+                    rec.path().display(),
+                    frame.width,
+                    frame.height,
+                    self.config.record_fps,
+                    self.config.record_mbps
+                ));
+                if let Some(note) = note {
+                    self.toast(note, WARN);
+                } else {
+                    self.toast("开始录制", BAD);
+                }
+                self.recorder = Some(rec);
+            }
+            Err(e) => {
+                self.shared.log(format!("录制启动失败：{e:#}"));
+                self.toast(format!("录制启动失败：{e}"), BAD);
+            }
+        }
+    }
+
+    pub fn stop_recording(&mut self) {
+        let Some(rec) = self.recorder.take() else {
+            return;
+        };
+        let frames = rec.frames();
+        let dropped = rec.dropped();
+        match rec.finish() {
+            Ok(path) => {
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                self.shared.log(format!(
+                    "录制完成：{}（{:.1} MB，{frames} 帧，丢 {dropped} 帧）",
+                    path.display(),
+                    size as f64 / 1_048_576.0
+                ));
+                self.toast(format!("已保存 {}", short(&path.display().to_string(), 44)), ACCENT);
+            }
+            Err(e) => {
+                self.shared.log(format!("录制收尾失败：{e:#}"));
+                self.toast(format!("录制收尾失败：{e}"), BAD);
+            }
+        }
+    }
+
+    pub fn audio_level(&self) -> Option<f32> {
+        self.audio.as_ref().map(|a| a.shared.level())
+    }
+
     // ================= 视频管理 =================
 
     pub fn refresh_cameras(&mut self) {
@@ -239,6 +521,9 @@ impl App {
     }
 
     pub fn stop_video(&mut self) {
+        // 用户手动停止：先收掉录制，别再自动开播
+        self.stop_recording();
+        self.auto_video_pending = false;
         if let Some(mut v) = self.video.take() {
             v.stop();
         }
@@ -279,9 +564,14 @@ impl App {
 
     pub fn tick(&mut self) {
         self.sync_texture();
+        self.drive_recording();
 
         // 设备列表由 USB 线程维护，这里只同步快照
         self.sync_devices();
+
+        // 音频：配置要求开就保持一条流，失败隔 5 秒重试
+        self.ensure_audio();
+        self.apply_audio_settings();
 
         // 断线自动重连
         let now_connected = self.connected();
@@ -301,6 +591,14 @@ impl App {
                     self.next_reconnect = None;
                     self.connect();
                 }
+            }
+        }
+
+        // 启动后自动开播（仅一次）
+        if self.auto_video_pending && self.config.auto_video && self.video.is_none() {
+            if !self.cameras.is_empty() && self.started.elapsed() > Duration::from_millis(700) {
+                self.auto_video_pending = false;
+                self.start_video();
             }
         }
 
@@ -697,6 +995,35 @@ impl App {
                         {
                             self.toggle_fullscreen(window);
                         }
+                        let rec_label = if self.is_recording() {
+                            format!("⏹ 停止 {}", self.record_elapsed_text())
+                        } else {
+                            "⏺ 录制".to_string()
+                        };
+                        let rec_btn = egui::Button::new(
+                            RichText::new(rec_label)
+                                .color(if self.is_recording() { Color32::WHITE } else { BAD })
+                                .strong(),
+                        )
+                        .fill(if self.is_recording() {
+                            Color32::from_rgb(0x8c, 0x1f, 0x1f)
+                        } else {
+                            Color32::TRANSPARENT
+                        });
+                        if ui
+                            .add_enabled(self.video.is_some(), rec_btn)
+                            .on_hover_text("录制成 MP4，存到录像目录（Cmd/Ctrl+Shift+R）")
+                            .clicked()
+                        {
+                            self.toggle_recording();
+                        }
+                        if ui
+                            .add_enabled(self.video.is_some(), egui::Button::new("📷 截图"))
+                            .on_hover_text("保存 PNG 到截图目录并复制到剪贴板（Cmd/Ctrl+Shift+S）")
+                            .clicked()
+                        {
+                            self.take_shot();
+                        }
                     });
                 });
             });
@@ -947,8 +1274,149 @@ impl App {
         });
 
         ui.separator();
+        ui.label(RichText::new("截图与录制").strong().size(13.0));
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(self.video.is_some(), egui::Button::new("截图"))
+                .clicked()
+            {
+                self.take_shot();
+            }
+            ui.label(RichText::new("Cmd+Shift+S").size(11.0).color(DIM));
+        });
+        ui.horizontal(|ui| {
+            let text = if self.is_recording() {
+                format!("⏹ 停止录制 {}", self.record_elapsed_text())
+            } else {
+                "⏺ 录制".to_string()
+            };
+            if ui
+                .add_enabled(self.video.is_some(), egui::Button::new(text))
+                .clicked()
+            {
+                self.toggle_recording();
+            }
+            ui.label(RichText::new("Cmd+Shift+R").size(11.0).color(DIM));
+        });
+        if self.is_recording() {
+            let frames = self.recorder.as_ref().map(|r| r.frames()).unwrap_or(0);
+            let dropped = self.recorder.as_ref().map(|r| r.dropped()).unwrap_or(0);
+            ui.label(
+                RichText::new(format!("● REC  {frames} 帧  丢 {dropped}"))
+                    .size(11.0)
+                    .color(BAD),
+            );
+            ui.ctx().request_repaint();
+        }
+        // 录像参数
+        let mut fps = self.config.record_fps;
+        egui::ComboBox::from_id_salt("record-fps")
+            .selected_text(RichText::new(format!("{fps} fps")).size(11.0))
+            .width(80.0)
+            .show_ui(ui, |ui| {
+                for v in [30u32, 60] {
+                    ui.selectable_value(&mut fps, v, format!("{v} fps"));
+                }
+            });
+        if fps != self.config.record_fps {
+            self.config.record_fps = fps;
+            self.save_config();
+        }
+        let mut mbps = self.config.record_mbps;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("码率").size(11.0).color(DIM));
+            if ui
+                .add(egui::Slider::new(&mut mbps, 2..=40).suffix(" Mbps").show_value(true))
+                .changed()
+            {
+                self.config.record_mbps = mbps;
+                self.save_config();
+            }
+        });
+        let mut rec_audio = self.config.record_audio;
+        if ui
+            .checkbox(&mut rec_audio, "录制时收录被控机声音")
+            .on_hover_text("采集卡 HDMI 音频，48 kHz 立体声 AAC")
+            .changed()
+        {
+            self.config.record_audio = rec_audio;
+            self.save_config();
+        }
+        ui.label(
+            RichText::new("录制中改参数，下次录制生效")
+                .size(10.0)
+                .color(DIM),
+        );
+        for (label, dir, which) in [
+            ("截图目录", self.config.shot_dir.clone(), WhichDir::Shot),
+            ("录像目录", self.config.record_dir.clone(), WhichDir::Record),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).size(11.0).color(DIM));
+                ui.label(
+                    RichText::new(short(&dir.display().to_string(), 26))
+                        .size(11.0)
+                        .monospace(),
+                );
+                if ui.small_button("更改").clicked() {
+                    self.pick_and_set(which);
+                }
+            });
+        }
+
+        ui.add_space(4.0);
+        ui.label(RichText::new("声音（被控机 → 本机）").strong().size(13.0));
+        let mut audio_on = self.config.audio_enabled;
+        if ui.checkbox(&mut audio_on, "播放被控机声音").changed() {
+            self.config.audio_enabled = audio_on;
+            self.save_config();
+        }
+        match (self.audio.is_some(), self.audio_level()) {
+            (false, _) => {
+                ui.label(RichText::new("音频未启动").size(11.0).color(DIM));
+            }
+            (true, Some(level)) => {
+                let db = if level <= 0.0001 {
+                    "-∞".to_string()
+                } else {
+                    format!("{:.0}", 20.0 * level.log10())
+                };
+                let bar = egui::ProgressBar::new((level * 3.0).clamp(0.0, 1.0))
+                    .desired_height(8.0)
+                    .text(RichText::new(format!("{db} dB")).size(10.0));
+                ui.add(bar);
+            }
+            _ => {}
+        }
+        let mut vol = self.config.audio_volume;
+        if ui
+            .add(egui::Slider::new(&mut vol, 0.0..=2.0).text("音量").fixed_decimals(2))
+            .changed()
+        {
+            self.config.audio_volume = vol;
+        }
+        let mut off = self.config.audio_offset_ms;
+        if ui
+            .add(
+                egui::Slider::new(&mut off, -300..=300)
+                    .text("音画偏移 ms")
+                    .suffix(" ms"),
+            )
+            .on_hover_text("口型对不上就调这个：正数=声音更晚")
+            .changed()
+        {
+            self.config.audio_offset_ms = off;
+        }
+
+        ui.separator();
         ui.checkbox(&mut self.show_log, "显示调试日志");
         ui.checkbox(&mut self.auto_connect, "自动连接 / 断线重连");
+        if ui
+            .checkbox(&mut self.config.auto_video, "启动后自动开播")
+            .changed()
+        {
+            self.save_config();
+        }
         ui.checkbox(&mut self.stretch, "视频拉伸铺满（不等比）");
 
         ui.separator();
@@ -1082,6 +1550,20 @@ impl App {
             }
         });
     }
+}
+
+/// 目录所在卷的可用空间（GB）。拿不到就返回 None，不阻止录制。
+fn free_space_gb(dir: &std::path::Path) -> Option<f64> {
+    let out = std::process::Command::new("df")
+        .arg("-k")
+        .arg(dir)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    let avail_kb: f64 = cols.get(3)?.parse().ok()?;
+    Some(avail_kb / 1_048_576.0)
 }
 
 fn short(s: &str, max: usize) -> String {

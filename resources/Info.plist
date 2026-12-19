@@ -28,6 +28,14 @@
 	<string>NSApplication</string>
 	<key>NSCameraUsageDescription</key>
 	<string>需要访问 HDMI 采集卡（MS2131 / UVC）才能显示被控电脑的画面。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>需要访问采集卡的 USB 音频输入，才能听到被控电脑的声音。只用于播放，不会录制上传。</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>把截图保存到你选择的目录（默认「图片」）。</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>把截图/录像保存到你选择的目录。</string>
+	<key>NSMoviesFolderUsageDescription</key>
+	<string>把录像保存到你选择的目录（默认「影片」）。</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Port of ElluIFX/KVM-Card-Mini (MIT) to native Rust.</string>
 </dict>
