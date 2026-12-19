@@ -719,6 +719,10 @@ impl ApplicationHandler<KvmEvent> for KvmApp {
             );
         }
         gl_window.window().set_visible(true);
+        // 调试/自动化用：KVM_CARD_MINI_FS=1 启动即全屏（远程盯屏、无键盘环境验证用）
+        if std::env::var("KVM_CARD_MINI_FS").is_ok() {
+            state.toggle_fullscreen(gl_window.window());
+        }
         self.egui_glow = Some(egui_glow);
         self.gl = Some(gl);
         self.gl_window = Some(gl_window);
@@ -875,6 +879,12 @@ impl KvmApp {
                 KeyCode::KeyB => {
                     if let Some(app) = self.app.as_mut() {
                         app.toggle_side_panel();
+                    }
+                    return true;
+                }
+                KeyCode::KeyT => {
+                    if let Some(app) = self.app.as_mut() {
+                        app.toggle_fs_pin_bar();
                     }
                     return true;
                 }

@@ -147,6 +147,8 @@ pub struct App {
     rgb: [u8; 3],
     show_log: bool,
     fullscreen: bool,
+    /// 全屏浮层顶栏当前是否显示（只在状态变化时写日志，不做别的用途）。
+    fs_bar_shown: bool,
     toast: Option<(String, Instant)>,
     /// 侧栏里真正吃键盘的控件（多行输入框 / 可键入的数字框）当前有焦点。
     text_focus: bool,
@@ -209,6 +211,7 @@ impl App {
             rgb: [0x20, 0xC0, 0x80],
             show_log: false,
             fullscreen: false,
+            fs_bar_shown: false,
             toast: None,
             text_focus: false,
             pasting: Arc::new(AtomicBool::new(false)),
@@ -881,8 +884,16 @@ impl App {
 
     pub fn toggle_fullscreen(&mut self, window: &Window) {
         self.fullscreen = !self.fullscreen;
+        log::info!(
+            "全屏：{}（顶栏{}）",
+            if self.fullscreen { "开" } else { "关" },
+            if self.config.fs_pin_bar { "常显" } else { "自动隐藏" }
+        );
         if self.fullscreen {
             window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+            if !self.config.fs_pin_bar {
+                self.toast("全屏：鼠标移到屏幕顶部可唤出工具栏（⌘/Ctrl+Shift+T 常显）", DIM);
+            }
         } else {
             window.set_fullscreen(None);
         }
@@ -975,7 +986,14 @@ impl App {
 
     pub fn paint(&mut self, ui: &mut egui::Ui, window: &Window) {
         self.text_focus = false;
-        self.toolbar(ui, window);
+        // 全屏时顶栏默认让位给画面：鼠标移到屏幕顶部边缘才以浮层浮出来，
+        // 不推挤画面（带外管理大多时间是在"看画面"，顶栏常驻只会挡内容）。
+        // 勾了「全屏时常显顶栏」就照常占一行。
+        if !self.fullscreen || self.config.fs_pin_bar {
+            self.toolbar(ui, window);
+        } else if self.fs_bar_wanted(ui.ctx()) {
+            self.floating_toolbar(ui.ctx(), window);
+        }
         // 全屏时把状态条让给画面
         if !self.fullscreen {
             self.status_bar(ui);
@@ -1078,6 +1096,50 @@ impl App {
             }
         });
         ui.add_space(3.0);
+    }
+
+    /// 全屏隐藏顶栏时：鼠标贴到屏幕顶部（含一点缓冲）才浮出来。
+    ///
+    /// 缓冲给到 56px：顶栏本身约 44px 高，指针按在按钮上时不会因为
+    /// 刚好越过 44px 边界而闪烁。
+    fn fs_bar_wanted(&mut self, ctx: &egui::Context) -> bool {
+        let top = ctx.content_rect().top();
+        let want = ctx
+            .input(|i| i.pointer.hover_pos())
+            .map(|p| p.y <= top + 56.0)
+            .unwrap_or(false);
+        // 只在状态翻转时记一行：现场排查"顶栏怎么不出来"时最有用
+        if want != self.fs_bar_shown {
+            self.fs_bar_shown = want;
+            log::info!("全屏顶栏浮层：{}", if want { "浮出" } else { "收起" });
+        }
+        want
+    }
+
+    /// 浮层顶栏：铺满窗口宽度、盖在画面之上，不参与布局，所以画面不会跳动。
+    fn floating_toolbar(&mut self, ctx: &egui::Context, window: &Window) {
+        let rect = ctx.content_rect();
+        let width = rect.width();
+        egui::Area::new(egui::Id::new("fs-toolbar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.left_top())
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                self.toolbar(ui, window);
+            });
+    }
+
+    /// 全屏时顶栏常显 / 自动隐藏的开关（快捷键 Cmd/Ctrl+Shift+T）。
+    pub fn toggle_fs_pin_bar(&mut self) {
+        self.config.fs_pin_bar = !self.config.fs_pin_bar;
+        self.save_config();
+        log::info!("全屏顶栏：{}", if self.config.fs_pin_bar { "常显" } else { "自动隐藏" });
+        let msg = if self.config.fs_pin_bar {
+            "全屏：顶栏常显"
+        } else {
+            "全屏：顶栏自动隐藏（鼠标移到顶部边缘唤出）"
+        };
+        self.toast(msg, ACCENT);
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, window: &Window) {
@@ -1199,9 +1261,31 @@ impl App {
                         }
                         if ui
                             .button(if self.fullscreen { "退出全屏" } else { "全屏" })
+                            .on_hover_text("Cmd/Ctrl+Shift+F")
                             .clicked()
                         {
                             self.toggle_fullscreen(window);
+                        }
+                        if self.fullscreen {
+                            // 全屏里顶栏随时会藏起来，这里放个一眼能找到的开关
+                            let pin_label = if self.config.fs_pin_bar {
+                                "顶栏常显"
+                            } else {
+                                "顶栏自动"
+                            };
+                            let pin_btn = egui::Button::new(RichText::new(pin_label).size(11.5));
+                            let pin_btn = if self.config.fs_pin_bar {
+                                pin_btn.fill(ACCENT.gamma_multiply(0.18))
+                            } else {
+                                pin_btn
+                            };
+                            if ui
+                                .add(pin_btn)
+                                .on_hover_text("全屏时顶栏是否常显（Cmd/Ctrl+Shift+T）")
+                                .clicked()
+                            {
+                                self.toggle_fs_pin_bar();
+                            }
                         }
                         let rec_label = if self.is_recording() {
                             format!("⏹ 停止 {}", self.record_elapsed_text())
@@ -1717,6 +1801,15 @@ impl App {
             self.save_config();
         }
         ui.checkbox(&mut self.stretch, "视频拉伸铺满（不等比）");
+        if ui
+            .checkbox(&mut self.config.fs_pin_bar, "全屏时常显顶栏")
+            .on_hover_text(
+                "不勾选：全屏自动隐藏顶栏，鼠标移到屏幕顶部边缘浮出（⌘/Ctrl+Shift+T 切换）",
+            )
+            .changed()
+        {
+            self.save_config();
+        }
 
         ui.add_space(2.0);
         let stats = self
@@ -1857,6 +1950,7 @@ impl App {
             ("Cmd+Shift+F", "全屏切换"),
             ("Cmd+Shift+L", "显示 / 隐藏日志"),
             ("Cmd+Shift+B", "显示 / 隐藏侧栏"),
+            ("Cmd+Shift+T", "全屏时顶栏常显 / 自动隐藏"),
             ("Esc", "退出相对模式"),
         ] {
             ui.horizontal(|ui| {

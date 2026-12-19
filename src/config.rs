@@ -38,6 +38,11 @@ pub struct Config {
     pub key_hold_ms: u32,
     /// 是否显示右侧控制栏（隐藏后画面铺满）。
     pub show_side: bool,
+    /// 全屏时顶栏是否常显。
+    ///
+    /// 默认 false：全屏把顶栏让给画面，鼠标移到屏幕顶部边缘才浮出来
+    /// （带外管理最常做的事就是"看画面"，顶栏一直占着反而挡内容）。
+    pub fs_pin_bar: bool,
     /// 是否开启浏览器访问（由核心服务监听，关掉桌面窗口也照旧可用）。
     pub web_enabled: bool,
     /// 浏览器访问端口。
@@ -74,6 +79,7 @@ impl Default for Config {
             mouse_rel: false,
             key_hold_ms: 40,
             show_side: true,
+            fs_pin_bar: false,
             web_enabled: false,
             web_port: 7788,
             web_token: String::new(),
