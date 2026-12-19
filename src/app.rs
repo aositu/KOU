@@ -1,0 +1,1094 @@
+//! 应用状态与界面（egui）。
+//!
+//! 布局沿用 Web 版的信息结构，但按桌面习惯重排：
+//!   顶部工具条：连接状态 / MCU 状态 / LED / 摄像头 / 全屏
+//!   右侧栏：输入开关、鼠标模式、特殊键、剪贴板、RGB、USB 切换
+//!   中央：视频画面（信箱式缩放），鼠标坐标直接映射到被控机
+//!   底部：调试日志
+//!
+//! 输入规则和 Web 版一致：
+//!   * 键盘只在「键盘开启 + 窗口有焦点 + 没在输入框里打字」时透传；
+//!   * 鼠标绝对模式只在指针位于画面内时发送，按画面矩形归一化到 0..0x7FFF；
+//!   * 鼠标相对模式锁定指针、隐藏光标，用原始位移（±127 分片）。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui::{Color32, RichText};
+use winit::keyboard::KeyCode;
+use winit::window::Window;
+
+use crate::input::{self, KeyboardState, MouseState};
+use crate::keymap::{char_usage, modifier_bit};
+use crate::protocol::*;
+use crate::usb::{DeviceEntry, Shared, UsbService};
+use crate::video::{self, CameraEntry, VideoLink};
+
+const ACCENT: Color32 = Color32::from_rgb(0x4C, 0xC2, 0xA0);
+const WARN: Color32 = Color32::from_rgb(0xE6, 0xA2, 0x3C);
+const BAD: Color32 = Color32::from_rgb(0xE0, 0x5A, 0x5A);
+const DIM: Color32 = Color32::from_rgb(0x8A, 0x90, 0x99);
+
+/// 鼠标绝对模式最小发送间隔（约 125Hz）。
+const MOUSE_SEND_INTERVAL: Duration = Duration::from_millis(8);
+/// 自动重连间隔。
+const RECONNECT_INTERVAL: Duration = Duration::from_millis(1500);
+
+pub type Notify = Arc<dyn Fn() + Send + Sync>;
+
+pub struct App {
+    ctx: egui::Context,
+    notify: Notify,
+
+    // —— 连接 ——
+    pub shared: Arc<Shared>,
+    service: Option<UsbService>,
+    pub devices: Vec<DeviceEntry>,
+    pub auto_connect: bool,
+    next_reconnect: Option<Instant>,
+
+    // —— 视频 ——
+    video: Option<VideoLink>,
+    pub cameras: Vec<CameraEntry>,
+    cam_sel: usize,
+    texture: Option<egui::TextureHandle>,
+    last_frame_seq: u64,
+    stretch: bool,
+    video_rect: Option<egui::Rect>,
+
+    // —— 输入 ——
+    kbd: KeyboardState,
+    mouse: MouseState,
+    pub kbd_enabled: bool,
+    pub mouse_enabled: bool,
+    pub rel_mode: bool,
+    rel_accum: (f32, f32),
+    wheel_accum: i32,
+    last_abs_send: Instant,
+    last_rel_flush: Instant,
+    held_mods: u8,
+
+    // —— 界面 ——
+    clipboard: String,
+    rgb: [u8; 3],
+    show_log: bool,
+    fullscreen: bool,
+    toast: Option<(String, Instant)>,
+    ui_wants_keyboard: bool,
+    pasting: Arc<AtomicBool>,
+    pub should_quit: bool,
+    devices_version: u64,
+    was_connected: bool,
+}
+
+impl App {
+    pub fn new(ctx: egui::Context, shared: Arc<Shared>, notify: Notify) -> Self {
+        // USB 服务线程必须在 UI 线程之外常驻（见 usb.rs 里 UsbService 的说明）
+        let service = match UsbService::start(Arc::clone(&shared)) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                shared.log(format!("启动 USB 服务失败：{e:#}"));
+                None
+            }
+        };
+        Self {
+            ctx,
+            notify,
+            shared,
+            service,
+            devices: Vec::new(),
+            auto_connect: true,
+            next_reconnect: None,
+            video: None,
+            cameras: Vec::new(),
+            cam_sel: 0,
+            texture: None,
+            last_frame_seq: 0,
+            stretch: false,
+            video_rect: None,
+            kbd: KeyboardState::new(),
+            mouse: MouseState::new(),
+            kbd_enabled: true,
+            mouse_enabled: true,
+            rel_mode: false,
+            rel_accum: (0.0, 0.0),
+            wheel_accum: 0,
+            last_abs_send: Instant::now() - MOUSE_SEND_INTERVAL,
+            last_rel_flush: Instant::now(),
+            held_mods: 0,
+            clipboard: String::new(),
+            rgb: [0x20, 0xC0, 0x80],
+            show_log: false,
+            fullscreen: false,
+            toast: None,
+            ui_wants_keyboard: false,
+            pasting: Arc::new(AtomicBool::new(false)),
+            should_quit: false,
+            devices_version: u64::MAX,
+            was_connected: false,
+        }
+    }
+
+    // ================= 连接管理 =================
+
+    /// 请求重新枚举设备（真正干活的是 USB 线程，结果通过 `Shared` 回灌）。
+    pub fn refresh_devices(&mut self) {
+        if let Some(service) = &self.service {
+            service.refresh_devices();
+        }
+        self.devices = self.shared.devices();
+    }
+
+    /// 从 USB 线程同步「发现了哪些卡」。
+    fn sync_devices(&mut self) {
+        let version = self.shared.devices_version.load(Ordering::Relaxed);
+        if version != self.devices_version {
+            self.devices_version = version;
+            self.devices = self.shared.devices();
+            if !self.devices.is_empty() {
+                let first = self.devices[0].label();
+                self.shared.log(format!("发现 {} 个 KVM 设备：{first}", self.devices.len()));
+            }
+        }
+    }
+
+    pub fn connected(&self) -> bool {
+        self.shared.is_connected()
+    }
+
+    pub fn connect(&mut self) {
+        let Some(service) = &self.service else {
+            self.toast("USB 服务未启动", BAD);
+            return;
+        };
+        if self.connected() {
+            return;
+        }
+        service.set_connect(true);
+        self.shared.clear_error();
+        self.toast("正在连接…", ACCENT);
+        self.next_reconnect = None;
+    }
+
+    pub fn disconnect(&mut self) {
+        self.release_all_input();
+        if let Some(service) = &self.service {
+            service.set_connect(false);
+        }
+        self.exit_relative();
+        self.next_reconnect = None;
+    }
+
+    fn release_all_input(&mut self) {
+        let mut kb = std::mem::take(&mut self.kbd);
+        kb.release_all();
+        if let Some(service) = &self.service {
+            service.send_urgent(kb.packet());
+        }
+        self.kbd = KeyboardState::new();
+        self.mouse.release_all();
+        self.held_mods = 0;
+    }
+
+    pub fn reset_mcu(&mut self) {
+        if let Some(service) = &self.service {
+            service.send_urgent(reset_packet());
+            service.set_connect(false);
+            self.shared.log("已发送 MCU 复位命令");
+        }
+        self.toast("MCU 正在重启，稍候会自动重连", WARN);
+        self.next_reconnect = Some(Instant::now() + Duration::from_millis(2500));
+    }
+
+    fn toast(&mut self, msg: impl Into<String>, _color: Color32) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    // ================= 视频管理 =================
+
+    pub fn refresh_cameras(&mut self) {
+        match video::list_cameras() {
+            Ok(list) => {
+                self.shared.log(format!("发现 {} 个摄像头", list.len()));
+                self.cameras = list;
+                // 优先选中疑似 UVC 采集卡
+                if let Some(idx) = self.cameras.iter().position(|c| c.likely_uvc) {
+                    self.cam_sel = idx;
+                }
+                self.cam_sel = self.cam_sel.min(self.cameras.len().saturating_sub(1));
+            }
+            Err(e) => {
+                self.shared.log(format!("{e}"));
+                self.cameras.clear();
+            }
+        }
+    }
+
+    pub fn start_video(&mut self) {
+        let Some(entry) = self.cameras.get(self.cam_sel).cloned() else {
+            self.shared.log("没有可用的摄像头，请先刷新列表");
+            return;
+        };
+        self.stop_video();
+        self.shared.log(format!("开始采集：{}", entry.display()));
+        match VideoLink::start(entry, Arc::clone(&self.notify)) {
+            Ok(link) => self.video = Some(link),
+            Err(e) => self.shared.log(format!("启动视频失败：{e}")),
+        }
+    }
+
+    pub fn stop_video(&mut self) {
+        if let Some(mut v) = self.video.take() {
+            v.stop();
+        }
+        self.texture = None;
+        self.last_frame_seq = 0;
+    }
+
+    fn sync_texture(&mut self) {
+        let Some(link) = &self.video else {
+            return;
+        };
+        let Some(frame) = link.shared.take() else {
+            return;
+        };
+        if frame.seq == self.last_frame_seq {
+            return;
+        }
+        self.last_frame_seq = frame.seq;
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [frame.width, frame.height],
+            &frame.rgba,
+        );
+        match &mut self.texture {
+            Some(tex) if tex.resolution() == [frame.width, frame.height] => {
+                tex.set(image, egui::TextureOptions::LINEAR);
+            }
+            _ => {
+                self.texture = Some(self.ctx.load_texture(
+                    "kvm-video",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+    }
+
+    // ================= 每帧推进 =================
+
+    pub fn tick(&mut self) {
+        self.sync_texture();
+
+        // 设备列表由 USB 线程维护，这里只同步快照
+        self.sync_devices();
+
+        // 断线自动重连
+        let now_connected = self.connected();
+        if self.was_connected && !now_connected {
+            self.release_all_input();
+            self.next_reconnect = Some(Instant::now() + RECONNECT_INTERVAL);
+            self.toast("设备已断开", BAD);
+        }
+        self.was_connected = now_connected;
+        if !self.connected() && self.auto_connect && !self.devices.is_empty() {
+            // 第一次发现设备（或断线后到点）就自动连上
+            if self.next_reconnect.is_none() {
+                self.next_reconnect = Some(Instant::now());
+            }
+            if let Some(at) = self.next_reconnect {
+                if Instant::now() >= at {
+                    self.next_reconnect = None;
+                    self.connect();
+                }
+            }
+        }
+
+        // 相对模式下的位移定时下发（即使窗口没事件也要发）
+        self.flush_mouse();
+    }
+
+    /// 请求重绘的节奏：有视频就按 60Hz 跑，否则 4Hz 省电。
+    pub fn repaint_after(&self) -> Duration {
+        if self.video.is_some() {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(250)
+        }
+    }
+
+    // ================= 输入事件（由 winit 转发） =================
+
+    fn can_capture_keys(&self) -> bool {
+        self.connected() && self.kbd_enabled && !self.ui_wants_keyboard
+    }
+
+    pub fn on_key(&mut self, code: KeyCode, pressed: bool, repeat: bool) {
+        if repeat && pressed {
+            return;
+        }
+        if !self.can_capture_keys() {
+            return;
+        }
+
+        let Some(service) = &self.service else { return };
+        if let Some(bit) = modifier_bit(code) {
+            self.kbd.set_modifier(bit, pressed);
+            service.send_urgent(self.kbd.packet());
+            return;
+        }
+        let changed = if pressed {
+            self.kbd.press(code)
+        } else {
+            self.kbd.release(code)
+        };
+        if changed {
+            service.send_urgent(self.kbd.packet());
+        }
+    }
+
+    pub fn on_focus_lost(&mut self) {
+        self.release_all_input();
+        self.exit_relative();
+    }
+
+    pub fn on_mouse_button(&mut self, button: winit::event::MouseButton, pressed: bool) {
+        if !self.connected() || !self.mouse_enabled {
+            return;
+        }
+        let Some(bit) = input::button_bit(button) else {
+            return;
+        };
+        self.mouse.set_button(bit, pressed);
+        if self.rel_mode {
+            self.flush_relative(true);
+        } else {
+            self.send_absolute(0);
+        }
+    }
+
+    /// 光标在窗口内移动。
+    pub fn on_cursor_moved(&mut self, pos: (f64, f64)) {
+        if !self.connected() || !self.mouse_enabled || self.rel_mode {
+            return;
+        }
+        let Some(rect) = self.video_rect else {
+            return;
+        };
+        // winit 给的是物理像素，egui 用逻辑点，这里统一用 egui 的换算
+        let ppp = self.ctx.pixels_per_point() as f64;
+        let p = egui::pos2((pos.0 / ppp) as f32, (pos.1 / ppp) as f32);
+        if !rect.contains(p) {
+            return;
+        }
+        let nx = (p.x - rect.min.x) / rect.width().max(1.0);
+        let ny = (p.y - rect.min.y) / rect.height().max(1.0);
+        if self.mouse.set_abs_normalized(nx, ny) {
+            self.send_absolute(0);
+        }
+    }
+
+    pub fn on_wheel(&mut self, lines: f32) {
+        if !self.connected() || !self.mouse_enabled {
+            return;
+        }
+        if lines.abs() < 1.0 && lines != 0.0 {
+            // 触控板像素级滚动：累到 1 格再发
+            self.wheel_accum += if lines > 0.0 { 1 } else { -1 };
+        } else {
+            self.wheel_accum += lines.round() as i32;
+        }
+        if self.rel_mode {
+            self.flush_relative(true);
+        } else {
+            let step = self.wheel_accum.clamp(-1, 1) as i8;
+            self.send_absolute(step);
+            self.wheel_accum = 0;
+        }
+    }
+
+    /// 相对模式的原始位移（winit `DeviceEvent::MouseMotion`）。
+    pub fn on_raw_motion(&mut self, dx: f64, dy: f64) {
+        if !self.rel_mode || !self.connected() || !self.mouse_enabled {
+            return;
+        }
+        self.rel_accum.0 += dx as f32;
+        self.rel_accum.1 += dy as f32;
+    }
+
+    fn send_absolute(&mut self, wheel: i8) {
+        if self.last_abs_send.elapsed() < MOUSE_SEND_INTERVAL && wheel == 0 {
+            return;
+        }
+        self.last_abs_send = Instant::now();
+        if let Some(service) = &self.service {
+            service.send(self.mouse.abs_packet(wheel));
+        }
+    }
+
+    fn flush_mouse(&mut self) {
+        if self.rel_mode {
+            self.flush_relative(false);
+        }
+    }
+
+    fn flush_relative(&mut self, force: bool) {
+        if !force && self.last_rel_flush.elapsed() < MOUSE_SEND_INTERVAL {
+            return;
+        }
+        let (dx, dy) = self.rel_accum;
+        let wheel = self.wheel_accum.clamp(-127, 127) as i8;
+        if dx == 0.0 && dy == 0.0 && wheel == 0 && self.mouse.buttons == 0 {
+            return;
+        }
+        self.rel_accum = (0.0, 0.0);
+        self.wheel_accum = 0;
+        self.last_rel_flush = Instant::now();
+
+        let Some(service) = &self.service else { return };
+        let chunks = input::split_rel(dx, dy);
+        let last = chunks.len().saturating_sub(1);
+        for (i, (sx, sy)) in chunks.iter().enumerate() {
+            let w = if i == last { wheel } else { 0 };
+            service.send(self.mouse.rel_packet(*sx, *sy, w));
+        }
+    }
+
+    pub fn enter_relative(&mut self, window: &Window) {
+        if self.rel_mode {
+            return;
+        }
+        self.rel_mode = true;
+        self.rel_accum = (0.0, 0.0);
+        let _ = window.set_cursor_visible(false);
+        // macOS 不支持 Locked，退而求其次 Confined + 每帧把指针拉回中心
+        if window
+            .set_cursor_grab(winit::window::CursorGrabMode::Locked)
+            .or_else(|_| window.set_cursor_grab(winit::window::CursorGrabMode::Confined))
+            .is_err()
+        {
+            self.shared.log("指针锁定失败，相对模式仍可通过原始位移使用");
+        }
+        self.shared.log("鼠标：相对模式（Esc 退出）");
+    }
+
+    pub fn exit_relative(&mut self) {
+        if !self.rel_mode {
+            return;
+        }
+        self.rel_mode = false;
+        self.rel_accum = (0.0, 0.0);
+        self.wheel_accum = 0;
+    }
+
+    /// 相对模式下把指针拉回窗口中心，避免顶到屏幕边缘后没有位移。
+    pub fn keep_pointer_centered(&mut self, window: &Window) {
+        if !self.rel_mode {
+            return;
+        }
+        let size = window.inner_size();
+        let _ = window.set_cursor_position(winit::dpi::PhysicalPosition::new(
+            size.width as f64 / 2.0,
+            size.height as f64 / 2.0,
+        ));
+    }
+
+    pub fn toggle_log_panel(&mut self) {
+        self.show_log = !self.show_log;
+    }
+
+    /// 退出前收尾：释放按键、断开连接、停采集。
+    pub fn shutdown(&mut self) {
+        self.release_all_input();
+        self.exit_relative();
+        if let Some(service) = &self.service {
+            service.set_connect(false);
+        }
+        self.stop_video();
+    }
+
+    pub fn toggle_fullscreen(&mut self, window: &Window) {
+        self.fullscreen = !self.fullscreen;
+        if self.fullscreen {
+            window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        } else {
+            window.set_fullscreen(None);
+        }
+    }
+
+    // ================= 特殊键 / 剪贴板 =================
+
+    fn tap_key(&mut self, code: KeyCode) {
+        let Some(service) = &self.service else { return };
+        if let Some(hid) = crate::keymap::hid_usage(code) {
+            service.send_urgent(keyboard_packet(0, &[hid]));
+            service.send_urgent(keyboard_packet(0, &[]));
+        }
+    }
+
+    fn tap_hid(&mut self, hid: u8, modifiers: u8) {
+        let Some(service) = &self.service else { return };
+        service.send_urgent(keyboard_packet(modifiers, &[hid]));
+        service.send_urgent(keyboard_packet(0, &[]));
+    }
+
+    fn toggle_modifier(&mut self, bit: u8) {
+        let Some(service) = &self.service else { return };
+        self.held_mods ^= bit;
+        self.kbd.set_modifier(bit, self.held_mods & bit != 0);
+        service.send_urgent(self.kbd.packet());
+    }
+
+    fn paste(&mut self) {
+        if !self.connected() {
+            return;
+        }
+        if self.pasting.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let Some(service) = &self.service else { return };
+        let tx = service.packet_tx();
+        let text = self.clipboard.clone();
+        let flag = Arc::clone(&self.pasting);
+        let shared = Arc::clone(&self.shared);
+        std::thread::spawn(move || {
+            let mut sent = 0usize;
+            let mut skipped = 0usize;
+            for ch in text.chars() {
+                match char_usage(ch) {
+                    Some((hid, shift)) => {
+                        let mods = if shift { MOD_LSHIFT } else { 0 };
+                        if !tx.send_timeout(keyboard_packet(mods, &[hid]), Duration::from_millis(200))
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(8));
+                        if !tx.send_timeout(keyboard_packet(0, &[]), Duration::from_millis(200)) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(8));
+                        sent += 1;
+                    }
+                    None => skipped += 1,
+                }
+            }
+            if skipped > 0 {
+                shared.log(format!(
+                    "剪贴板：已发送 {sent} 个字符，跳过 {skipped} 个（中文等字符无法用 HID 直发）"
+                ));
+            } else {
+                shared.log(format!("剪贴板：已发送 {sent} 个字符"));
+            }
+            flag.store(false, Ordering::Relaxed);
+        });
+    }
+
+    // ================= 界面 =================
+
+    pub fn paint(&mut self, ui: &mut egui::Ui, window: &Window) {
+        self.toolbar(ui, window);
+        if self.show_log {
+            self.log_panel(ui);
+        }
+        self.side_panel(ui, window);
+        self.video_panel(ui);
+        self.ui_wants_keyboard = ui.ctx().egui_wants_keyboard_input();
+    }
+
+    fn status_badge(ui: &mut egui::Ui, text: &str, on: bool) {
+        let color = if on { ACCENT } else { Color32::from_rgb(0x4a, 0x4a, 0x4f) };
+        ui.label(RichText::new(text).size(12.0).color(color).strong());
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, window: &Window) {
+        let st = self.shared.status();
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(0x1b, 0x1d, 0x21))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let connected = self.connected() && self.shared.is_connected();
+                    let (dot, text) = if connected {
+                        (ACCENT, "已连接")
+                    } else {
+                        (BAD, "未连接")
+                    };
+                    ui.label(RichText::new("●").color(dot).size(14.0));
+                    ui.label(RichText::new(text).size(13.0).color(dot));
+
+                    if connected {
+                        if ui.button("断开").clicked() {
+                            self.disconnect();
+                        }
+                        if ui.button("重置 MCU").clicked() {
+                            self.reset_mcu();
+                        }
+                    } else {
+                        if ui.button("连接").clicked() {
+                            self.connect();
+                        }
+                        if ui.button("重新扫描").clicked() {
+                            self.refresh_devices();
+                        }
+                    }
+
+                    ui.separator();
+
+                    // MCU 状态位
+                    match st {
+                        Some(st) => {
+                            Self::status_badge(ui, "就绪", st.ready());
+                            Self::status_badge(ui, "USB1", st.usb1_ok());
+                            Self::status_badge(ui, "USB2", st.usb2_ok());
+                            let sent = self.shared.packets_sent();
+                            if sent > 0 {
+                                ui.label(
+                                    RichText::new(format!("已发 {sent} 包"))
+                                        .size(12.0)
+                                        .color(DIM),
+                                );
+                            }
+                            if st.kbd_active() {
+                                Self::status_badge(ui, "键盘活动", true);
+                            }
+                            if st.mouse_active() {
+                                Self::status_badge(ui, "鼠标活动", true);
+                            }
+                            ui.separator();
+                            Self::status_badge(ui, "NUM", st.num_lock());
+                            Self::status_badge(ui, "CAPS", st.caps_lock());
+                            Self::status_badge(ui, "SCRL", st.scroll_lock());
+                        }
+                        None => {
+                            ui.label(RichText::new("状态未知").size(12.0).color(DIM));
+                        }
+                    }
+
+                    ui.separator();
+                    ui.label(RichText::new("视频").size(12.0).color(DIM));
+                    let cam_text = self
+                        .cameras
+                        .get(self.cam_sel)
+                        .map(|c| c.display())
+                        .unwrap_or_else(|| "未找到摄像头".into());
+                    egui::ComboBox::from_id_salt("camera")
+                        .selected_text(RichText::new(short(&cam_text, 34)).size(12.0))
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for (i, cam) in self.cameras.iter().enumerate() {
+                                ui.selectable_value(&mut self.cam_sel, i, cam.display());
+                            }
+                        });
+                    if ui.button("刷新").clicked() {
+                        self.refresh_cameras();
+                    }
+                    if self.video.is_some() {
+                        if ui.button("停止").clicked() {
+                            self.stop_video();
+                        }
+                    } else if ui.button("开播").clicked() {
+                        self.start_video();
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(if self.fullscreen { "退出全屏" } else { "全屏" })
+                            .clicked()
+                        {
+                            self.toggle_fullscreen(window);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn log_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("debug-log")
+            .resizable(true)
+            .exact_size(150.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("调试日志").size(12.0).color(DIM));
+                    if ui.small_button("清空").clicked() {
+                        if let Ok(mut log) = self.shared.log.lock() {
+                            log.clear();
+                        }
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for line in self.shared.log_lines() {
+                            ui.label(
+                                RichText::new(line)
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(Color32::from_rgb(0x9a, 0xa3, 0xad)),
+                            );
+                        }
+                    });
+            });
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui, window: &Window) {
+        egui::Panel::right("side")
+            .resizable(true)
+            .default_size(268.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.side_contents(ui, window);
+                    });
+            });
+    }
+
+    fn side_contents(&mut self, ui: &mut egui::Ui, window: &Window) {
+        let connected = self.connected() && self.shared.is_connected();
+
+        ui.add_space(4.0);
+        ui.label(RichText::new("输入").strong().size(13.0));
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.kbd_enabled, "键盘透传");
+            ui.checkbox(&mut self.mouse_enabled, "鼠标透传");
+        });
+
+        ui.add_space(6.0);
+        ui.label(RichText::new("鼠标模式").strong().size(13.0));
+        ui.horizontal(|ui| {
+            let mut abs = !self.rel_mode;
+            if ui.radio_value(&mut abs, true, "绝对").clicked() && self.rel_mode {
+                self.exit_relative();
+                let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
+                let _ = window.set_cursor_visible(true);
+            }
+            let mut rel = self.rel_mode;
+            if ui.radio_value(&mut rel, true, "相对（锁定指针）").clicked() {
+                self.enter_relative(window);
+            }
+        });
+        if self.rel_mode {
+            ui.label(
+                RichText::new("指针已锁定：按 Esc 退出相对模式")
+                    .size(11.0)
+                    .color(WARN),
+            );
+        } else {
+            ui.label(
+                RichText::new("绝对模式：光标必须在画面内才发送坐标")
+                    .size(11.0)
+                    .color(DIM),
+            );
+        }
+
+        ui.separator();
+        ui.label(RichText::new("特殊键").strong().size(13.0));
+        ui.label(
+            RichText::new("Ctrl/Alt/Shift/Cmd 是开关式，点一下按下，再点一下松开")
+                .size(11.0)
+                .color(DIM),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for (label, bit) in [
+                ("Ctrl", MOD_LCTRL),
+                ("Alt", MOD_LALT),
+                ("Shift", MOD_LSHIFT),
+                ("Cmd", MOD_LGUI),
+            ] {
+                let on = self.held_mods & bit != 0;
+                if ui.selectable_label(on, label).clicked() {
+                    self.toggle_modifier(bit);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for i in 1..=12 {
+                let code = match i {
+                    1 => KeyCode::F1,
+                    2 => KeyCode::F2,
+                    3 => KeyCode::F3,
+                    4 => KeyCode::F4,
+                    5 => KeyCode::F5,
+                    6 => KeyCode::F6,
+                    7 => KeyCode::F7,
+                    8 => KeyCode::F8,
+                    9 => KeyCode::F9,
+                    10 => KeyCode::F10,
+                    11 => KeyCode::F11,
+                    _ => KeyCode::F12,
+                };
+                if ui.small_button(format!("F{i}")).clicked() {
+                    self.tap_key(code);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (label, code) in [
+                ("Esc", KeyCode::Escape),
+                ("Tab", KeyCode::Tab),
+                ("Enter", KeyCode::Enter),
+                ("Del", KeyCode::Delete),
+                ("Home", KeyCode::Home),
+                ("End", KeyCode::End),
+                ("PgUp", KeyCode::PageUp),
+                ("PgDn", KeyCode::PageDown),
+                ("Ins", KeyCode::Insert),
+                ("PrtSc", KeyCode::PrintScreen),
+                ("Caps", KeyCode::CapsLock),
+                ("Win", KeyCode::SuperLeft),
+                ("Menu", KeyCode::ContextMenu),
+                ("←", KeyCode::ArrowLeft),
+                ("↑", KeyCode::ArrowUp),
+                ("↓", KeyCode::ArrowDown),
+                ("→", KeyCode::ArrowRight),
+            ] {
+                if ui.small_button(label).clicked() {
+                    if matches!(code, KeyCode::SuperLeft | KeyCode::CapsLock) {
+                        // Win / Caps 用连击不好使，直接当普通键点一次
+                        self.tap_hid(
+                            crate::keymap::hid_usage(code).unwrap_or(0),
+                            0,
+                        );
+                    } else {
+                        self.tap_key(code);
+                    }
+                }
+            }
+        });
+        if ui.button("发送 Ctrl+Alt+Del").clicked() {
+            if let Some(service) = &self.service {
+                service.send_urgent(keyboard_packet(MOD_LCTRL | MOD_LALT, &[0x4C]));
+                service.send_urgent(keyboard_packet(0, &[]));
+            }
+        }
+
+        ui.separator();
+        ui.label(RichText::new("剪贴板").strong().size(13.0));
+        ui.label(
+            RichText::new("在被控机上逐字输入（仅 ASCII；中文请用被控机自带输入法）")
+                .size(11.0)
+                .color(DIM),
+        );
+        ui.add(
+            egui::TextEdit::multiline(&mut self.clipboard)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .hint_text("要发送的文字…"),
+        );
+        let sending = self.pasting.load(Ordering::Relaxed);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !sending && connected && !self.clipboard.is_empty(),
+                    egui::Button::new(if sending { "发送中…" } else { "发送" }),
+                )
+                .clicked()
+            {
+                self.paste();
+            }
+            if ui.button("清空").clicked() {
+                self.clipboard.clear();
+            }
+        });
+
+        ui.separator();
+        ui.label(RichText::new("USB 切换 / 供电").strong().size(13.0));
+        ui.horizontal_wrapped(|ui| {
+            for (label, sub) in [
+                ("上位机", SWITCH_MASTER),
+                ("被控机", SWITCH_TARGET),
+                ("断开/断电", SWITCH_FLOAT),
+                ("查询", SWITCH_QUERY),
+            ] {
+                if ui
+                    .add_enabled(connected, egui::Button::new(label))
+                    .clicked()
+                {
+                    if let Some(service) = &self.service {
+                        service.send(switch_packet(sub));
+                        service.query_switch();
+                        self.shared.log(format!("USB 切换：{label}"));
+                    }
+                }
+            }
+        });
+        match self.shared.switch() {
+            Some(sw) => {
+                ui.label(
+                    RichText::new(format!(
+                        "供电 {} · 数据线 {} · 使能 {}",
+                        if sw.power { "接通" } else { "断电" },
+                        if sw.direction_target { "被控端" } else { "上位机" },
+                        if sw.enabled { "是" } else { "否" }
+                    ))
+                    .size(11.0)
+                    .color(DIM),
+                );
+            }
+            None => {
+                ui.label(RichText::new("切换状态未知").size(11.0).color(DIM));
+            }
+        }
+
+        ui.separator();
+        ui.label(RichText::new("MCU 指示灯").strong().size(13.0));
+        ui.horizontal(|ui| {
+            ui.color_edit_button_srgb(&mut self.rgb);
+            if ui
+                .add_enabled(connected, egui::Button::new("写入"))
+                .clicked()
+            {
+                if let Some(service) = &self.service {
+                    service.send(rgb_packet(self.rgb[0], self.rgb[1], self.rgb[2]));
+                    self.shared.log("已写入 WS2812B 颜色（固件处于自动模式时会被状态色覆盖）");
+                }
+            }
+        });
+
+        ui.separator();
+        ui.checkbox(&mut self.show_log, "显示调试日志");
+        ui.checkbox(&mut self.auto_connect, "自动连接 / 断线重连");
+        ui.checkbox(&mut self.stretch, "视频拉伸铺满（不等比）");
+
+        ui.separator();
+        let stats = self
+            .video
+            .as_ref()
+            .map(|v| {
+                format!(
+                    "{} · {} fps · 已收 {} 帧",
+                    v.shared.format().unwrap_or_else(|| "—".into()),
+                    v.shared.fps.load(Ordering::Relaxed),
+                    v.shared.frames.load(Ordering::Relaxed)
+                )
+            })
+            .unwrap_or_else(|| "视频未启动".into());
+        ui.label(RichText::new(stats).size(11.0).color(DIM));
+        if let Some(err) = self.video.as_ref().and_then(|v| v.shared.error()) {
+            ui.label(RichText::new(short(&err, 120)).size(11.0).color(BAD));
+        }
+
+        ui.separator();
+        ui.label(RichText::new("快捷键").strong().size(12.0));
+        for line in [
+            "Esc      退出相对模式",
+            "Ctrl+Shift+F  全屏切换",
+            "Ctrl+Shift+L  显示/隐藏日志",
+        ] {
+            ui.label(RichText::new(line).size(11.0).monospace().color(DIM));
+        }
+        if self.ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.rel_mode {
+            self.exit_relative();
+            let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
+            let _ = window.set_cursor_visible(true);
+        }
+    }
+
+    fn video_panel(&mut self, ui: &mut egui::Ui) {
+        let frame = egui::Frame::NONE.fill(Color32::from_rgb(0x12, 0x13, 0x16));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            let avail = ui.available_rect_before_wrap();
+            let (rect, resp) = ui.allocate_exact_size(
+                avail.size(),
+                egui::Sense::click_and_drag(),
+            );
+
+            if resp.clicked() {
+                resp.request_focus();
+            }
+
+            let (vw, vh) = self
+                .video
+                .as_ref()
+                .and_then(|v| v.shared.latest.lock().ok().and_then(|l| l.as_ref().map(|f| (f.width, f.height))))
+                .or_else(|| self.texture.as_ref().map(|t| (t.resolution()[0], t.resolution()[1])))
+                .unwrap_or((16, 9));
+
+            let (x, y, w, h) = video::fit_rect(rect.width(), rect.height(), vw, vh, self.stretch);
+            let img_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.min.x + x, rect.min.y + y),
+                egui::vec2(w, h),
+            );
+            self.video_rect = Some(img_rect);
+
+            if let Some(tex) = &self.texture {
+                egui::Image::from_texture(egui::load::SizedTexture::new(tex.id(), egui::vec2(w, h)))
+                    .paint_at(ui, img_rect);
+            } else {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if self.video.is_some() {
+                        "正在等待第一帧…"
+                    } else {
+                        "视频未启动\n在顶部工具条选择摄像头后点「开播」"
+                    },
+                    egui::FontId::proportional(15.0),
+                    DIM,
+                );
+            }
+
+            // 未连接时的遮罩提示
+            if !self.connected() && self.texture.is_none() {
+                let msg = if self.devices.is_empty() {
+                    "未找到 KVM 卡：请插好 USB 并点击「重新扫描」"
+                } else {
+                    "点击顶部「连接」开始控制被控机"
+                };
+                ui.painter().text(
+                    rect.center() + egui::vec2(0.0, 40.0),
+                    egui::Align2::CENTER_CENTER,
+                    msg,
+                    egui::FontId::proportional(13.0),
+                    WARN,
+                );
+            }
+
+            // 鼠标相对模式：提示条
+            if self.rel_mode {
+                let bar = egui::Rect::from_min_size(
+                    rect.min + egui::vec2(0.0, rect.height() - 26.0),
+                    egui::vec2(rect.width(), 26.0),
+                );
+                ui.painter()
+                    .rect_filled(bar, 0.0, Color32::from_black_alpha(160));
+                ui.painter().text(
+                    bar.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "相对模式已开启 · 按 Esc 释放指针",
+                    egui::FontId::proportional(12.0),
+                    WARN,
+                );
+            }
+
+            // toast
+            if let Some((msg, at)) = &self.toast {
+                if at.elapsed() < Duration::from_secs(3) {
+                    let toast_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.center().x, rect.min.y + 34.0),
+                        egui::vec2(360.0, 30.0),
+                    );
+                    ui.painter()
+                        .rect_filled(toast_rect, 6.0, Color32::from_black_alpha(200));
+                    ui.painter().text(
+                        toast_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        msg,
+                        egui::FontId::proportional(13.0),
+                        Color32::WHITE,
+                    );
+                }
+            }
+        });
+    }
+}
+
+fn short(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", chars[..max].iter().collect::<String>())
+    }
+}

@@ -1,0 +1,649 @@
+//! KVM Card Mini —— macOS 原生客户端（Rust 重写版）。
+//!
+//! 对应上游 `ElluIFX/KVM-Card-Mini-PySide6`（web 分支）的 WebUSB 客户端：
+//! 用 CH582F 的 Vendor-Specific 接口发 10 字节报文控制键鼠，用 MS2131 的
+//! UVC 采集卡取 HDMI 画面。macOS 上不需要浏览器、不需要 Python，直接走
+//! IOKit/libusb + AVFoundation。
+//!
+//! 用法：
+//!   kvm-card-mini             启动图形界面
+//!   kvm-card-mini --probe     命令行自检（USB 描述符、状态应答、切换状态）
+//!   kvm-card-mini --selftest-input 真发一遍键鼠报文
+//!   kvm-card-mini --help      帮助
+
+mod app;
+mod input;
+mod keymap;
+mod offmain;
+mod protocol;
+mod usb;
+mod video;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
+use winit::application::ApplicationHandler;
+use winit::event::{DeviceEvent, ElementState, MouseScrollDelta, WindowEvent};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use egui_glow::glow;
+use winit::window::WindowId;
+
+const APP_TITLE: &str = "KVM Card Mini";
+
+fn main() -> Result<()> {
+    init_logging();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--probe") {
+        return usb::probe();
+    }
+    if args.iter().any(|a| a == "--selftest-input") {
+        return usb::selftest_input();
+    }
+    if args.iter().any(|a| a == "--probe-camera") {
+        return probe_camera();
+    }
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_help();
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("{} {}", APP_TITLE, env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    run_gui()
+}
+
+/// 日志同时写 stderr 和 `~/Library/Logs/KVM Card Mini.log`。
+/// 从 Finder 双击 .app 启动时没有终端，日志文件是唯一能看到现场的地方。
+fn init_logging() {
+    struct Tee {
+        file: Option<std::sync::Mutex<std::fs::File>>,
+    }
+    impl std::io::Write for Tee {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _ = std::io::stderr().write_all(buf);
+            if let Some(file) = &self.file {
+                if let Ok(mut f) = file.lock() {
+                    let _ = f.write_all(buf);
+                }
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            let _ = std::io::stderr().flush();
+            if let Some(file) = &self.file {
+                if let Ok(mut f) = file.lock() {
+                    let _ = f.flush();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let path = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join("Library/Logs/KVM Card Mini.log"));
+    let file = path.and_then(|p| {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+            .ok()
+    });
+
+    let mut builder =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    if file.is_some() {
+        builder.target(env_logger::Target::Pipe(Box::new(Tee {
+            file: file.map(std::sync::Mutex::new),
+        })));
+    }
+    let _ = builder.try_init();
+}
+
+fn print_help() {
+    println!(
+        "{title} {ver} —— CH582F + MS2131 USB KVM 的 macOS 客户端
+
+用法:
+  {bin}                启动图形界面
+  {bin} --probe        命令行自检：USB 描述符、读状态应答、USB 切换状态
+  {bin} --probe-camera 列出系统摄像头（只枚举，不打开，不需要相机权限）
+  {bin} --selftest-input 真发一遍键鼠报文（验证卡是否接受写入）
+  {bin} -V, --version  版本
+  {bin} -h, --help     本帮助
+
+快捷键:
+  Esc              退出鼠标相对模式（释放指针）
+  Ctrl+Shift+F     全屏切换
+  Ctrl+Shift+L     显示/隐藏调试日志
+
+首次使用注意:
+  1. 摄像头权限只对 .app 包生效；用 `cargo run` 直接跑会被 TCC 拒绝。
+     请用 scripts/bundle.sh 生成 KVM Card Mini.app，从那里启动。
+  2. 如果浏览器里开着 WebUSB 页面，会占住接口 0，本程序将无法连接。",
+        title = APP_TITLE,
+        ver = env!("CARGO_PKG_VERSION"),
+        bin = std::env::args()
+            .next()
+            .unwrap_or_else(|| "kvm-card-mini".into()),
+    );
+}
+
+fn probe_camera() -> Result<()> {
+    match video::list_cameras() {
+        Ok(list) => {
+            println!("发现 {} 个摄像头：", list.len());
+            for (i, cam) in list.iter().enumerate() {
+                println!(
+                    "  [{}] {}{}",
+                    i,
+                    cam.display(),
+                    if cam.likely_uvc {
+                        "  ← 疑似 UVC 采集卡"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+        Err(e) => println!("枚举摄像头失败：{e}"),
+    }
+    Ok(())
+}
+
+// ============================ 窗口 ============================
+
+/// glutin 窗口 + OpenGL 上下文（结构参考 egui_glow 官方 pure_glow 示例）。
+struct GlWindow {
+    window: winit::window::Window,
+    gl_context: glutin::context::PossiblyCurrentContext,
+    gl_display: glutin::display::Display,
+    gl_surface: glutin::surface::Surface<glutin::surface::WindowSurface>,
+}
+
+impl GlWindow {
+    unsafe fn new(event_loop: &winit::event_loop::ActiveEventLoop) -> Result<Self> {
+        use glutin::display::GetGlDisplay as _;
+        use glutin::display::GlDisplay as _;
+        use glutin::prelude::GlSurface as _;
+        use glutin::prelude::NotCurrentGlContext as _;
+        use winit::raw_window_handle::HasWindowHandle as _;
+
+        let attrs = winit::window::WindowAttributes::default()
+            .with_title(APP_TITLE)
+            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 800.0))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(960.0, 600.0))
+            .with_resizable(true)
+            .with_visible(false);
+
+        let template = glutin::config::ConfigTemplateBuilder::new()
+            .prefer_hardware_accelerated(None)
+            .with_depth_size(0)
+            .with_stencil_size(0)
+            .with_transparency(false);
+
+        let (mut window, gl_config) = glutin_winit::DisplayBuilder::new()
+            .with_window_attributes(Some(attrs.clone()))
+            .build(event_loop, template, |mut configs| {
+                configs.next().expect("找不到可用的 OpenGL 配置")
+            })
+            .map_err(|e| anyhow::anyhow!("创建 GL 配置失败: {e}"))?;
+
+        let gl_display = gl_config.display();
+        let raw_handle = window
+            .as_ref()
+            .map(|w| w.window_handle().expect("window handle").as_raw());
+
+        let ctx_attrs = glutin::context::ContextAttributesBuilder::new().build(raw_handle);
+        let fallback_attrs = glutin::context::ContextAttributesBuilder::new()
+            .with_context_api(glutin::context::ContextApi::Gles(None))
+            .build(raw_handle);
+        let not_current = gl_display
+            .create_context(&gl_config, &ctx_attrs)
+            .or_else(|_| gl_display.create_context(&gl_config, &fallback_attrs))
+            .context("创建 OpenGL 上下文失败")?;
+
+        let window = match window.take() {
+            Some(w) => w,
+            None => glutin_winit::finalize_window(event_loop, attrs, &gl_config)
+                .context("创建窗口失败")?,
+        };
+
+        let size = window.inner_size();
+        let (w, h): (u32, u32) = size.into();
+        let surface_attrs =
+            glutin::surface::SurfaceAttributesBuilder::<glutin::surface::WindowSurface>::new()
+                .build(
+                    window.window_handle()?.as_raw(),
+                    std::num::NonZeroU32::new(w.max(1)).unwrap(),
+                    std::num::NonZeroU32::new(h.max(1)).unwrap(),
+                );
+        let gl_surface = gl_display
+            .create_window_surface(&gl_config, &surface_attrs)
+            .context("创建 GL 表面失败")?;
+        let gl_context = not_current
+            .make_current(&gl_surface)
+            .context("激活 GL 上下文失败")?;
+        let _ = gl_surface.set_swap_interval(
+            &gl_context,
+            glutin::surface::SwapInterval::Wait(std::num::NonZeroU32::new(1).unwrap()),
+        );
+
+        Ok(Self {
+            window,
+            gl_context,
+            gl_display,
+            gl_surface,
+        })
+    }
+
+    fn window(&self) -> &winit::window::Window {
+        &self.window
+    }
+
+    fn resize(&self, size: winit::dpi::PhysicalSize<u32>) {
+        use glutin::prelude::GlSurface as _;
+        if let (Some(w), Some(h)) = (
+            std::num::NonZeroU32::new(size.width),
+            std::num::NonZeroU32::new(size.height),
+        ) {
+            self.gl_surface.resize(&self.gl_context, w, h);
+        }
+    }
+
+    fn swap_buffers(&self) {
+        use glutin::prelude::GlSurface as _;
+        let _ = self.gl_surface.swap_buffers(&self.gl_context);
+    }
+
+    fn proc_address(&self, addr: &std::ffi::CStr) -> *const std::ffi::c_void {
+        use glutin::display::GlDisplay as _;
+        self.gl_display.get_proc_address(addr)
+    }
+}
+
+// ============================ 事件循环 ============================
+
+#[derive(Debug)]
+enum KvmEvent {
+    Redraw(Duration),
+}
+
+struct KvmApp {
+    proxy: winit::event_loop::EventLoopProxy<KvmEvent>,
+    gl_window: Option<GlWindow>,
+    gl: Option<Arc<glow::Context>>,
+    egui_glow: Option<egui_glow::EguiGlow>,
+    app: Option<app::App>,
+    mods: ModifiersState,
+    repaint_delay: Duration,
+}
+
+impl KvmApp {
+    fn new(proxy: winit::event_loop::EventLoopProxy<KvmEvent>) -> Self {
+        Self {
+            proxy,
+            gl_window: None,
+            gl: None,
+            egui_glow: None,
+            app: None,
+            mods: ModifiersState::empty(),
+            repaint_delay: Duration::from_millis(16),
+        }
+    }
+}
+
+impl ApplicationHandler<KvmEvent> for KvmApp {
+    fn resumed(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+        if self.gl_window.is_some() {
+            return;
+        }
+        let (gl_window, gl) = match unsafe { GlWindow::new(event_loop) } {
+            Ok(gl_window) => {
+                let gl = unsafe {
+                    glow::Context::from_loader_function(|s| {
+                        let cs = std::ffi::CString::new(s).expect("GL 函数名非法");
+                        gl_window.proc_address(&cs)
+                    })
+                };
+                (gl_window, Arc::new(gl))
+            }
+            Err(e) => {
+                log::error!("初始化图形环境失败：{e:#}");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let egui_glow = egui_glow::EguiGlow::new(event_loop, Arc::clone(&gl), None, None, true);
+        let ctx = egui_glow.egui_ctx.clone();
+        install_fonts(&ctx);
+        ctx.set_visuals(egui::Visuals::dark());
+        ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(6.0, 6.0);
+            style.spacing.button_padding = egui::vec2(8.0, 3.0);
+        });
+
+        // egui 自己的重绘请求（动画等）
+        let proxy_for_repaint = std::sync::Mutex::new(self.proxy.clone());
+        ctx.set_request_repaint_callback(move |info| {
+            if let Ok(p) = proxy_for_repaint.lock() {
+                let _ = p.send_event(KvmEvent::Redraw(info.delay));
+            }
+        });
+
+        // 后台线程（USB 状态、视频新帧）唤醒 UI 用
+        let proxy_for_notify = std::sync::Mutex::new(self.proxy.clone());
+        let notify: app::Notify = Arc::new(move || {
+            if let Ok(p) = proxy_for_notify.lock() {
+                let _ = p.send_event(KvmEvent::Redraw(Duration::ZERO));
+            }
+        });
+
+        let shared = Arc::new(usb::Shared::new(Arc::clone(&notify)));
+        let mut state = app::App::new(ctx, Arc::clone(&shared), notify);
+        state.refresh_devices();
+        state.refresh_cameras();
+        if !state.devices.is_empty() {
+            state.connect();
+        }
+        if !state.cameras.is_empty() {
+            state.start_video();
+        }
+
+        {
+            let w = gl_window.window();
+            log::info!(
+                "窗口：inner_size={:?} outer_position={:?} scale={} visible={:?}",
+                w.inner_size(),
+                w.outer_position(),
+                w.scale_factor(),
+                w.is_visible()
+            );
+        }
+        gl_window.window().set_visible(true);
+        self.egui_glow = Some(egui_glow);
+        self.gl = Some(gl);
+        self.gl_window = Some(gl_window);
+        self.app = Some(state);
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &winit::event_loop::ActiveEventLoop,
+        _id: WindowId,
+        event: WindowEvent,
+    ) {
+        // 快捷键先处理（要抢在转发给被控机之前）
+        if let WindowEvent::KeyboardInput { event: key, .. } = &event {
+            if key.state == ElementState::Pressed {
+                if let PhysicalKey::Code(code) = key.physical_key {
+                    if self.handle_hotkey(code) {
+                        return;
+                    }
+                }
+            }
+        }
+        if matches!(
+            event,
+            WindowEvent::CloseRequested | WindowEvent::Destroyed
+        ) {
+            event_loop.exit();
+            return;
+        }
+        if matches!(event, WindowEvent::RedrawRequested) {
+            self.redraw(event_loop);
+            return;
+        }
+
+        let Some(gl_window) = self.gl_window.as_mut() else {
+            return;
+        };
+        let Some(app) = self.app.as_mut() else {
+            return;
+        };
+        let Some(egui_glow) = self.egui_glow.as_mut() else {
+            return;
+        };
+
+        match &event {
+            WindowEvent::Resized(size) => gl_window.resize(*size),
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::Focused(false) => app.on_focus_lost(),
+            WindowEvent::MouseInput { state, button, .. } => {
+                app.on_mouse_button(*button, *state == ElementState::Pressed);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                app.on_cursor_moved((position.x, position.y));
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => *y,
+                    MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 40.0,
+                };
+                app.on_wheel(lines);
+            }
+            WindowEvent::KeyboardInput { event: key, .. } => {
+                let pressed = key.state == ElementState::Pressed;
+                if let PhysicalKey::Code(code) = key.physical_key {
+                    app.on_key(code, pressed, key.repeat);
+                }
+            }
+            _ => {}
+        }
+
+        let response = egui_glow.on_window_event(gl_window.window(), &event);
+        if response.repaint {
+            gl_window.window().request_redraw();
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &winit::event_loop::ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if let Some(app) = self.app.as_mut() {
+                app.on_raw_motion(delta.0, delta.1);
+            }
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop, event: KvmEvent) {
+        match event {
+            KvmEvent::Redraw(delay) => {
+                self.repaint_delay = delay;
+                if let Some(gl) = &self.gl_window {
+                    gl.window().request_redraw();
+                }
+            }
+        }
+    }
+
+    fn new_events(
+        &mut self,
+        _event_loop: &winit::event_loop::ActiveEventLoop,
+        cause: winit::event::StartCause,
+    ) {
+        if let winit::event::StartCause::ResumeTimeReached { .. } = cause {
+            if let Some(gl) = &self.gl_window {
+                gl.window().request_redraw();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+        let frame = self
+            .app
+            .as_ref()
+            .map(|a| a.repaint_after())
+            .unwrap_or(Duration::from_millis(250));
+        let delay = frame.min(self.repaint_delay.max(Duration::from_millis(1)));
+        event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+            std::time::Instant::now() + delay,
+        ));
+    }
+
+    fn exiting(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop) {
+        if let Some(app) = self.app.as_mut() {
+            app.shutdown();
+        }
+        if let Some(egui_glow) = self.egui_glow.as_mut() {
+            egui_glow.destroy();
+        }
+    }
+}
+
+impl KvmApp {
+    /// 处理应用内快捷键；返回 true 表示这个按键已被消费。
+    fn handle_hotkey(&mut self, code: KeyCode) -> bool {
+        let ctrl = self.mods.control_key() || self.mods.super_key();
+        let shift = self.mods.shift_key();
+        if ctrl && shift {
+            match code {
+                KeyCode::KeyF => {
+                    if let (Some(app), Some(gl)) = (self.app.as_mut(), self.gl_window.as_ref()) {
+                        app.toggle_fullscreen(gl.window());
+                    }
+                    return true;
+                }
+                KeyCode::KeyL => {
+                    if let Some(app) = self.app.as_mut() {
+                        app.toggle_log_panel();
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        let in_rel = self.app.as_ref().map(|a| a.rel_mode).unwrap_or(false);
+        if code == KeyCode::Escape && in_rel {
+            self.exit_relative_pointer();
+            if let Some(app) = self.app.as_mut() {
+                app.exit_relative();
+            }
+            return true;
+        }
+        false
+    }
+
+    /// 释放指针抓取（相对模式退出/失焦时用）。
+    fn exit_relative_pointer(&mut self) {
+        if let Some(gl) = self.gl_window.as_ref() {
+            let window = gl.window();
+            let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
+            let _ = window.set_cursor_visible(true);
+        }
+    }
+
+    fn redraw(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+        let (Some(gl_window), Some(app), Some(egui_glow)) = (
+            self.gl_window.as_mut(),
+            self.app.as_mut(),
+            self.egui_glow.as_mut(),
+        ) else {
+            return;
+        };
+
+        app.tick();
+        if app.rel_mode {
+            app.keep_pointer_centered(gl_window.window());
+        }
+
+        let window = gl_window.window();
+        egui_glow.run(window, |ui| app.paint(ui, window));
+
+        if let Some(gl) = &self.gl {
+            unsafe {
+                use glow::HasContext as _;
+                gl.clear_color(0.07, 0.075, 0.09, 1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+        }
+        egui_glow.paint(window);
+        gl_window.swap_buffers();
+
+        if app.should_quit {
+            event_loop.exit();
+        }
+    }
+}
+
+// ============================ 字体 ============================
+
+/// 装一套中文字体。egui 自带字体没有 CJK，不装的话界面中文全是方框。
+fn install_fonts(ctx: &egui::Context) {
+    let Some(bytes) = load_cjk_font() else {
+        log::warn!("没有找到可用的中文字体，界面中文会显示为方框");
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "cjk".to_owned(),
+        Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "cjk".to_owned());
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .push("cjk".to_owned());
+    ctx.set_fonts(fonts);
+}
+
+fn load_cjk_font() -> Option<Vec<u8>> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    // 1) 随 .app 打包的字体（scripts/bundle.sh 会把系统字体拷进去，换机器也能用）
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent().and_then(|p| p.parent()) {
+            for name in ["cjk.ttf", "cjk.ttc", "cjk.otf"] {
+                candidates.push(dir.join("Resources").join("fonts").join(name));
+            }
+        }
+    }
+    // 2) 系统字体（macOS 自带，CJK 覆盖够用）
+    for p in [
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+    ] {
+        candidates.push(std::path::PathBuf::from(p));
+    }
+
+    for path in candidates {
+        match std::fs::read(&path) {
+            Ok(bytes) if bytes.len() > 1024 => {
+                log::info!("使用中文字体：{}", path.display());
+                return Some(bytes);
+            }
+            _ => continue,
+        }
+    }
+    None
+}
+
+// ============================ 入口 ============================
+
+fn run_gui() -> Result<()> {
+    let event_loop = winit::event_loop::EventLoop::<KvmEvent>::with_user_event()
+        .build()
+        .context("创建事件循环失败")?;
+    let proxy = event_loop.create_proxy();
+    let mut app = KvmApp::new(proxy);
+    event_loop.run_app(&mut app).context("事件循环异常退出")?;
+    Ok(())
+}
