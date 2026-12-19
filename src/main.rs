@@ -33,6 +33,9 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--probe") {
         return usb::probe();
     }
+    if args.iter().any(|a| a == "--web") {
+        return run_web(&args);
+    }
     if args.iter().any(|a| a == "--mcp") {
         return mcp::serve();
     }
@@ -67,6 +70,26 @@ fn main() -> Result<()> {
     }
 
     run_gui()
+}
+
+/// `--web` 入口：起网页服务（HID 独占，别和 GUI/MCP 同时开）。
+fn run_web(args: &[String]) -> Result<()> {
+    let get = |name: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let host = get("--host").unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = get("--port")
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(7788);
+    let token = get("--token").unwrap_or_default();
+    // 绑到 0.0.0.0 却又不设 token 等于把机器交出去，直接拒绝
+    if host != "127.0.0.1" && host != "localhost" && token.is_empty() {
+        anyhow::bail!("对外监听必须带 --token <字符串>，否则任何人都能控制这台机器");
+    }
+    kvm_card_mini::web::serve(kvm_card_mini::web::WebOptions { host, port, token })
 }
 
 /// 日志同时写 stderr 和 `~/Library/Logs/KVM Card Mini.log`。

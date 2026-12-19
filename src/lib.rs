@@ -18,3 +18,4 @@ pub mod record_audio;
 pub mod shot;
 pub mod usb;
 pub mod video;
+pub mod web;
