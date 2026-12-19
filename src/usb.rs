@@ -194,13 +194,39 @@ enum Msg {
 }
 
 /// 可克隆的报文发送端，给「逐字粘贴」这类后台线程用。
+///
+/// 两种后端：本进程直接持有 USB 线程（单机模式），或转发给 daemon（总线模式）。
 #[derive(Clone)]
-pub struct PacketTx(Sender<Msg>);
+pub struct PacketTx {
+    local: Option<Sender<Msg>>,
+    bus: Option<Arc<crate::bus::BusClient>>,
+}
 
 impl PacketTx {
+    fn local(tx: Sender<Msg>) -> Self {
+        Self {
+            local: Some(tx),
+            bus: None,
+        }
+    }
+
+    fn bus(client: Arc<crate::bus::BusClient>) -> Self {
+        Self {
+            local: None,
+            bus: Some(client),
+        }
+    }
+
     /// 带超时发送；返回 false 表示连接已关闭或队列长期阻塞。
     pub fn send_timeout(&self, packet: [u8; PACKET_LEN], timeout: Duration) -> bool {
-        self.0.send_timeout(Msg::Packet(packet), timeout).is_ok()
+        let _ = timeout;
+        if let Some(client) = &self.bus {
+            return client.send_packet(packet, true);
+        }
+        match &self.local {
+            Some(tx) => tx.send_timeout(Msg::Packet(packet), timeout).is_ok(),
+            None => false,
+        }
     }
 }
 
@@ -235,7 +261,7 @@ impl UsbService {
 
     /// 拿一个可克隆的发送端（给后台线程用）。
     pub fn packet_tx(&self) -> PacketTx {
-        PacketTx(self.tx.clone())
+        PacketTx::local(self.tx.clone())
     }
 
     /// 发一个报文，队列满时阻塞一会儿（按键不能丢）。
@@ -656,4 +682,105 @@ fn hex(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+
+/// 一个入口（GUI / `--web` / `--mcp`）到 KVM 卡的连接。
+///
+/// 有 daemon 在跑就走总线（`Bus`），否则退回单机（`Local`，自己开 USB 线程）。
+/// 这样「GUI 开着就不能开网页」的独占冲突就没有了。
+pub enum Service {
+    Local(UsbService),
+    Bus(Arc<crate::bus::BusClient>),
+}
+
+impl Service {
+    /// 优先连 daemon；没有就把 daemon 拉起来；都失败才自己持卡。
+    ///
+    /// 设 `KVM_CARD_MINI_NO_DAEMON=1` 可强制单机模式（老行为）。
+    pub fn open(shared: Arc<Shared>, notify: crate::video::Notify) -> Result<Self> {
+        if std::env::var("KVM_CARD_MINI_NO_DAEMON").is_err() {
+            if let Some(client) =
+                crate::bus::BusClient::connect(Arc::clone(&shared), notify.clone())?
+            {
+                return Ok(Service::Bus(Arc::new(client)));
+            }
+            if crate::bus::spawn_daemon().is_ok() {
+                for _ in 0..40 {
+                    std::thread::sleep(Duration::from_millis(80));
+                    if let Some(client) =
+                        crate::bus::BusClient::connect(Arc::clone(&shared), notify.clone())?
+                    {
+                        return Ok(Service::Bus(Arc::new(client)));
+                    }
+                }
+            }
+        }
+        Ok(Service::Local(UsbService::start(shared)?))
+    }
+
+    pub fn is_bus(&self) -> bool {
+        matches!(self, Service::Bus(_))
+    }
+
+    pub fn bus(&self) -> Option<&Arc<crate::bus::BusClient>> {
+        match self {
+            Service::Bus(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    pub fn packet_tx(&self) -> PacketTx {
+        match self {
+            Service::Local(s) => s.packet_tx(),
+            Service::Bus(b) => PacketTx::bus(Arc::clone(b)),
+        }
+    }
+
+    pub fn send(&self, packet: [u8; PACKET_LEN]) -> bool {
+        match self {
+            Service::Local(s) => s.send(packet),
+            Service::Bus(b) => b.send_packet(packet, false),
+        }
+    }
+
+    pub fn send_urgent(&self, packet: [u8; PACKET_LEN]) {
+        match self {
+            Service::Local(s) => s.send_urgent(packet),
+            Service::Bus(b) => {
+                b.send_packet(packet, true);
+            }
+        }
+    }
+
+    pub fn query_switch(&self) {
+        match self {
+            Service::Local(s) => s.query_switch(),
+            Service::Bus(b) => b.query_switch(),
+        }
+    }
+
+    pub fn refresh_devices(&self) {
+        match self {
+            Service::Local(s) => s.refresh_devices(),
+            // 总线模式下设备表由 daemon 维护，随状态一起下发；
+            // 客户端再发 refresh 会和「状态更新→UI 再刷新」形成死循环。
+            Service::Bus(_) => {}
+        }
+    }
+
+    pub fn set_connect(&self, on: bool) {
+        match self {
+            Service::Local(s) => s.set_connect(on),
+            Service::Bus(b) => b.set_connect(on),
+        }
+    }
+
+    pub fn shutdown(&self) {
+        match self {
+            Service::Local(s) => s.shutdown(),
+            // daemon 不归客户端管：断开自己这条连接就好
+            Service::Bus(b) => b.stop(),
+        }
+    }
 }

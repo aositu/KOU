@@ -26,8 +26,8 @@ use crate::keymap::{char_usage, modifier_bit};
 use crate::protocol::*;
 use crate::record::Recorder;
 use crate::shot;
-use crate::usb::{DeviceEntry, Shared, UsbService};
-use crate::video::{self, CameraEntry, VideoLink};
+use crate::usb::{DeviceEntry, Service, Shared};
+use crate::video::{self, CameraEntry, VideoLink, VideoSource};
 
 const ACCENT: Color32 = Color32::from_rgb(0x4C, 0xC2, 0xA0);
 const WARN: Color32 = Color32::from_rgb(0xE6, 0xA2, 0x3C);
@@ -102,7 +102,7 @@ pub struct App {
 
     // —— 连接 ——
     pub shared: Arc<Shared>,
-    service: Option<UsbService>,
+    service: Option<Service>,
     pub devices: Vec<DeviceEntry>,
     pub auto_connect: bool,
     /// 启动时刻（自动开播用）。
@@ -112,7 +112,7 @@ pub struct App {
     next_reconnect: Option<Instant>,
 
     // —— 视频 ——
-    video: Option<VideoLink>,
+    video: Option<VideoSource>,
     pub cameras: Vec<CameraEntry>,
     cam_sel: usize,
     texture: Option<egui::TextureHandle>,
@@ -161,8 +161,13 @@ impl App {
     pub fn new(ctx: egui::Context, shared: Arc<Shared>, notify: Notify) -> Self {
         // USB 服务线程必须在 UI 线程之外常驻（见 usb.rs 里 UsbService 的说明）
         let config = Config::load();
-        let service = match UsbService::start(Arc::clone(&shared)) {
-            Ok(s) => Some(s),
+        let service = match Service::open(Arc::clone(&shared), Arc::clone(&notify)) {
+            Ok(s) => {
+                if s.is_bus() {
+                    shared.log("已连上本机 daemon（键鼠与画面走总线）");
+                }
+                Some(s)
+            }
             Err(e) => {
                 shared.log(format!("启动 USB 服务失败：{e:#}"));
                 None
@@ -305,7 +310,7 @@ impl App {
             self.toast("还没有画面，先开播再截", WARN);
             return;
         };
-        let Some(frame) = link.shared.take() else {
+        let Some(frame) = link.shared().take() else {
             self.toast("还没收到帧，稍等一下", WARN);
             return;
         };
@@ -438,7 +443,7 @@ impl App {
         let Some(link) = &self.video else {
             return;
         };
-        if let Some(frame) = link.shared.take() {
+        if let Some(frame) = link.shared().take() {
             if frame.seq == self.last_recorded_seq {
                 return;
             }
@@ -471,7 +476,7 @@ impl App {
             self.toast("先开播再录", WARN);
             return;
         };
-        let Some(frame) = link.shared.take() else {
+        let Some(frame) = link.shared().take() else {
             self.toast("还没收到帧，稍等一下", WARN);
             return;
         };
@@ -567,6 +572,14 @@ impl App {
     }
 
     pub fn start_video(&mut self) {
+        // 总线模式：画面由 daemon 采一次、广播给所有入口，不再自己开摄像头
+        if let Some(bus) = self.service.as_ref().and_then(|s| s.bus()).cloned() {
+            self.stop_video();
+            bus.request_status();
+            self.video = Some(VideoSource::Remote(bus.video()));
+            self.shared.log("画面来自 daemon（总线），本机不再重复打开采集卡");
+            return;
+        }
         let Some(entry) = self.cameras.get(self.cam_sel).cloned() else {
             self.shared.log("没有可用的摄像头，请先刷新列表");
             return;
@@ -574,7 +587,7 @@ impl App {
         self.stop_video();
         self.shared.log(format!("开始采集：{}", entry.display()));
         match VideoLink::start(entry, Arc::clone(&self.notify)) {
-            Ok(link) => self.video = Some(link),
+            Ok(link) => self.video = Some(VideoSource::Local(link)),
             Err(e) => self.shared.log(format!("启动视频失败：{e}")),
         }
     }
@@ -594,7 +607,7 @@ impl App {
         let Some(link) = &self.video else {
             return;
         };
-        let Some(frame) = link.shared.take() else {
+        let Some(frame) = link.shared().take() else {
             return;
         };
         if frame.seq == self.last_frame_seq {
@@ -1284,7 +1297,7 @@ impl App {
                     let (w, h, fps, frames) = match &self.video {
                         Some(link) => {
                             let (w, h) = link
-                                .shared
+                                .shared()
                                 .latest
                                 .lock()
                                 .ok()
@@ -1293,8 +1306,8 @@ impl App {
                             (
                                 w,
                                 h,
-                                link.shared.fps.load(Ordering::Relaxed),
-                                link.shared.frames.load(Ordering::Relaxed),
+                                link.shared().fps.load(Ordering::Relaxed),
+                                link.shared().frames.load(Ordering::Relaxed),
                             )
                         }
                         None => (0, 0, 0, 0),
@@ -1751,14 +1764,14 @@ impl App {
             .map(|v| {
                 format!(
                     "{} · {} fps · 已收 {} 帧",
-                    v.shared.format().unwrap_or_else(|| "—".into()),
-                    v.shared.fps.load(Ordering::Relaxed),
-                    v.shared.frames.load(Ordering::Relaxed)
+                    v.shared().format().unwrap_or_else(|| "—".into()),
+                    v.shared().fps.load(Ordering::Relaxed),
+                    v.shared().frames.load(Ordering::Relaxed)
                 )
             })
             .unwrap_or_else(|| "视频未启动".into());
         ui.label(RichText::new(stats).size(11.0).color(DIM));
-        if let Some(err) = self.video.as_ref().and_then(|v| v.shared.error()) {
+        if let Some(err) = self.video.as_ref().and_then(|v| v.shared().error()) {
             ui.label(RichText::new(short(&err, 120)).size(11.0).color(BAD));
         }
 
@@ -1801,7 +1814,7 @@ impl App {
             let (vw, vh) = self
                 .video
                 .as_ref()
-                .and_then(|v| v.shared.latest.lock().ok().and_then(|l| l.as_ref().map(|f| (f.width, f.height))))
+                .and_then(|v| v.shared().latest.lock().ok().and_then(|l| l.as_ref().map(|f| (f.width, f.height))))
                 .or_else(|| self.texture.as_ref().map(|t| (t.resolution()[0], t.resolution()[1])))
                 .unwrap_or((16, 9));
 

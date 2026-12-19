@@ -24,7 +24,7 @@ use nokhwa::utils::{
 };
 use nokhwa::Camera;
 
-type Notify = Arc<dyn Fn() + Send + Sync>;
+pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 /// 停止采集时最多等多久让线程收尾。
 const STOP_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -111,7 +111,7 @@ pub struct VideoShared {
 }
 
 impl VideoShared {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             latest: Mutex::new(None),
             error: Mutex::new(None),
@@ -132,6 +132,28 @@ impl VideoShared {
 
     pub fn format(&self) -> Option<String> {
         self.format.lock().ok()?.clone()
+    }
+}
+
+impl VideoShared {
+    /// 远端（daemon 总线）送来的帧：只更新最新帧与计数，其余交给 UI 读。
+    pub fn publish(&self, frame: Frame) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut slot) = self.latest.lock() {
+            *slot = Some(Arc::new(frame));
+        }
+    }
+
+    pub fn set_error(&self, msg: Option<String>) {
+        if let Ok(mut slot) = self.error.lock() {
+            *slot = msg;
+        }
+    }
+
+    pub fn set_format(&self, msg: Option<String>) {
+        if let Ok(mut slot) = self.format.lock() {
+            *slot = msg;
+        }
     }
 }
 
@@ -535,5 +557,26 @@ mod tests {
             30,
         );
         assert_eq!(describe_format(&f), "1920x1080 @30fps MJPEG");
+    }
+}
+
+/// 画面来源：本进程直接抓采集卡，或者从 daemon 总线收帧。
+pub enum VideoSource {
+    Local(VideoLink),
+    Remote(Arc<VideoShared>),
+}
+
+impl VideoSource {
+    pub fn shared(&self) -> &Arc<VideoShared> {
+        match self {
+            VideoSource::Local(link) => &link.shared,
+            VideoSource::Remote(shared) => shared,
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let VideoSource::Local(link) = self {
+            link.stop();
+        }
     }
 }

@@ -19,8 +19,8 @@ use serde_json::{json, Value};
 use crate::config::Config;
 use crate::protocol::*;
 use crate::shot;
-use crate::usb::{Shared, UsbService};
-use crate::video::{self, Frame, VideoLink};
+use crate::usb::{Service, Shared};
+use crate::video::{self, Frame, VideoLink, VideoSource};
 
 /// 一次按下的默认保持时间（毫秒）。被控机是轮询读 HID 的（Windows 约 8–10ms），
 /// 两次报文落在同一轮询周期里按下那一帧会被盖掉：实测 5ms 全丢、40ms 全过。
@@ -33,8 +33,8 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 
 struct Server {
     shared: Arc<Shared>,
-    service: UsbService,
-    video: Option<VideoLink>,
+    service: Service,
+    video: Option<VideoSource>,
     config: Config,
     /// 最近一次下发的绝对坐标（固件不回读光标位置）。
     pos: (u16, u16),
@@ -44,7 +44,8 @@ impl Server {
     fn new() -> Result<Self> {
         let config = Config::load();
         let shared = Arc::new(Shared::new(Arc::new(|| {})));
-        let service = UsbService::start(shared.clone())?;
+        let notify: crate::app::Notify = Arc::new(|| {});
+        let service = Service::open(shared.clone(), notify)?;
         service.set_connect(true);
         // 等第一轮枚举+握手完成，客户端拿到 --mcp 就立刻问状态也不会报"未连接"
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -85,6 +86,11 @@ impl Server {
         if self.video.is_some() {
             return Ok(());
         }
+        // 有 daemon 就直接用它的画面，别再去抢采集卡
+        if let Some(bus) = self.service.bus().cloned() {
+            self.video = Some(VideoSource::Remote(bus.video()));
+            return Ok(());
+        }
         let cams = video::list_cameras()?;
         let cam = cams
             .iter()
@@ -93,7 +99,7 @@ impl Server {
             .cloned()
             .ok_or_else(|| anyhow!("没有找到采集卡（UVC 设备）"))?;
         let notify: crate::app::Notify = Arc::new(|| {});
-        self.video = Some(VideoLink::start(cam, notify)?);
+        self.video = Some(VideoSource::Local(VideoLink::start(cam, notify)?));
         Ok(())
     }
 
@@ -108,7 +114,7 @@ impl Server {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if let Some(link) = &self.video {
-                if let Some(f) = link.shared.take() {
+                if let Some(f) = link.shared().take() {
                     return Ok(f);
                 }
             }
@@ -123,7 +129,7 @@ impl Server {
         self.video
             .as_ref()
             .map(|v| {
-                f32::from_bits(v.shared.fps.load(std::sync::atomic::Ordering::Relaxed))
+                f32::from_bits(v.shared().fps.load(std::sync::atomic::Ordering::Relaxed))
             })
             .unwrap_or(0.0)
     }
@@ -477,10 +483,10 @@ fn call_tool(srv: &mut Server, name: &str, args: &Value) -> Result<(String, Opti
             let devices = srv.shared.devices().len();
             let video = srv.video.as_ref().map(|v| {
                 json!({
-                    "fps": f32::from_bits(v.shared.fps.load(std::sync::atomic::Ordering::Relaxed)),
-                    "frames": v.shared.frames.load(std::sync::atomic::Ordering::Relaxed),
-                    "format": v.shared.format(),
-                    "error": v.shared.error(),
+                    "fps": f32::from_bits(v.shared().fps.load(std::sync::atomic::Ordering::Relaxed)),
+                    "frames": v.shared().frames.load(std::sync::atomic::Ordering::Relaxed),
+                    "format": v.shared().format(),
+                    "error": v.shared().error(),
                 })
             });
             let text = json!({

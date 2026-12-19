@@ -27,7 +27,7 @@ use axum::routing::get;
 use axum::Router;
 use serde_json::json;
 
-use crate::usb::{Shared, UsbService};
+use crate::usb::{Service, Shared};
 
 /// 网页服务的启动参数。
 pub struct WebOptions {
@@ -39,7 +39,7 @@ pub struct WebOptions {
 
 struct AppState {
     shared: Arc<Shared>,
-    service: Arc<UsbService>,
+    service: Arc<Service>,
     token: String,
     started: Instant,
 }
@@ -55,7 +55,8 @@ pub fn serve(opts: WebOptions) -> Result<()> {
 
 async fn run(opts: WebOptions) -> Result<()> {
     let shared = Arc::new(Shared::new(Arc::new(|| {})));
-    let service = Arc::new(UsbService::start(Arc::clone(&shared))?);
+    let notify: crate::app::Notify = Arc::new(|| {});
+    let service = Arc::new(Service::open(Arc::clone(&shared), notify)?);
     service.set_connect(true);
 
     // 等第一轮枚举+握手，浏览器第一次请求状态时不会是"未连接"
@@ -87,7 +88,7 @@ async fn run(opts: WebOptions) -> Result<()> {
 
     log::info!("网页服务已启动：http://{local}/?t={}", opts.token);
     println!("网页服务已启动：http://{local}/?t={}", opts.token);
-    println!("（本机控制键鼠需要保持本进程运行，且不要同时开桌面 GUI）");
+    println!("（键鼠控制由本进程或本机 daemon 执行；GUI / --mcp 可以同时跑）");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

@@ -1,0 +1,804 @@
+//! 本机总线：「持卡进程」（daemon）与各入口（GUI / `--web` / `--mcp`）之间的通道。
+//!
+//! 起因：hidapi 对设备的占用是**独占**的。同一时刻两个进程各自
+//! `hid_open_path`，第二个必然拿到 `0xE00002C5 exclusive access`，
+//! 于是「GUI 开着就不能开网页」。
+//!
+//! 解决：只让一个进程碰硬件。`--daemon` 启动后独占 HID + 采集卡，
+//! 客户端连本机 unix socket，把「发包 / 订阅状态 / 收帧」当成普通请求发过去。
+//!
+//! 协议（双向）：
+//!   * 客户端 → daemon：一行一个 JSON，`{"cmd":"packet","hex":"..","urgent":true}`
+//!   * daemon → 客户端：`[u8 type][u32 长度][负载]`，type = b'J' 状态 JSON / b'F' 视频帧
+//!
+//! 帧用未压缩 RGBA 直传（本机 socket，省一次编解码；1080p30 约 240MB/s，
+//! unix socket 扛得住），这样 GUI 拿到的画面和直连采集卡一模一样，录像不带 JPEG 味。
+
+use std::fs;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use crossbeam_channel::{bounded, Sender};
+use serde_json::{json, Value};
+
+use crate::config::Config;
+use crate::protocol::{PACKET_LEN, StatusReport, SwitchReport};
+use crate::usb::{DeviceEntry, Shared, UsbService};
+use crate::video::{self, Frame, VideoShared, VideoLink};
+
+type Notify = Arc<dyn Fn() + Send + Sync>;
+
+pub const MSG_JSON: u8 = b'J';
+pub const MSG_FRAME: u8 = b'F';
+
+/// daemon 的 socket 路径：跟配置文件放同一个目录。
+pub fn socket_path() -> PathBuf {
+    Config::path()
+        .parent()
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir())
+        .join("daemon.sock")
+}
+
+fn frame_msg_owned(payload: Vec<u8>) -> Arc<Vec<u8>> {
+    let mut buf = Vec::with_capacity(payload.len() + 5);
+    buf.push(MSG_FRAME);
+    buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&payload);
+    Arc::new(buf)
+}
+
+fn json_msg(v: &Value) -> Arc<Vec<u8>> {
+    let body = serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec());
+    let mut buf = Vec::with_capacity(body.len() + 5);
+    buf.push(MSG_JSON);
+    buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&body);
+    Arc::new(buf)
+}
+
+// ---------------------------------------------------------------- 服务端
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Codec {
+    /// 不推帧（只要状态/控制）
+    None,
+    /// 未压缩 RGBA：跟直连采集卡一模一样，给本机 GUI / 录像用
+    Raw,
+    /// JPEG：给网页/远程之类带宽敏感的客户端
+    Jpeg,
+}
+
+struct ClientHandle {
+    id: u64,
+    tx: Sender<Arc<Vec<u8>>>,
+    codec: Mutex<Codec>,
+}
+
+struct Hub {
+    service: Arc<UsbService>,
+    shared: Arc<Shared>,
+    video: Mutex<Option<Arc<VideoShared>>>,
+    clients: Mutex<Vec<ClientHandle>>,
+    next_client: AtomicU64,
+    started: Instant,
+    quit: std::sync::atomic::AtomicBool,
+}
+
+fn push_handle(h: &ClientHandle, msg: Arc<Vec<u8>>) {
+    // 慢客户端积压时丢新帧（画面本来就要的是"最新"，丢哪一帧无所谓），
+    // 这样单个卡住的网页不会把 daemon 的内存吃掉。
+    let _ = h.tx.try_send(msg);
+}
+
+fn broadcast(hub: &Hub, msg: Arc<Vec<u8>>) {
+    if let Ok(list) = hub.clients.lock() {
+        for h in list.iter() {
+            push_handle(h, Arc::clone(&msg));
+        }
+    }
+}
+
+fn snapshot(hub: &Hub) -> Value {
+    let shared = &hub.shared;
+    let mcu = shared.status();
+    let sw = shared.switch();
+    let devices: Vec<Value> = shared
+        .devices()
+        .iter()
+        .map(|d| {
+            json!({
+                "path": d.path,
+                "interface": d.interface,
+                "serial": d.serial,
+                "manufacturer": d.manufacturer,
+                "product": d.product,
+            })
+        })
+        .collect();
+    let mut log: Vec<String> = shared.log_lines();
+    if log.len() > 60 {
+        log.drain(..log.len() - 60);
+    }
+    let (format, frames, fps) = hub
+        .video
+        .lock()
+        .ok()
+        .and_then(|v| v.clone())
+        .map(|v| {
+            (
+                v.format(),
+                v.frames.load(Ordering::Relaxed),
+                v.fps.load(Ordering::Relaxed),
+            )
+        })
+        .unwrap_or((None, 0, 0));
+    json!({
+        "ev": "status",
+        "connected": shared.is_connected(),
+        "packets": shared.packets_sent(),
+        "error": shared.last_error(),
+        "log": log,
+        "devices": devices,
+        "mcu": mcu.map(|s| json!({"leds": s.leds, "flags": s.flags, "led_auto": s.led_auto})),
+        "switch": sw.map(|s| json!({"power": s.power, "dir": s.direction_target, "enabled": s.enabled})),
+        "video": {"format": format, "frames": frames, "fps": fps},
+        "uptime": hub.started.elapsed().as_secs(),
+    })
+}
+
+fn decode_packet(v: &Value) -> Option<[u8; PACKET_LEN]> {
+    let hex = v.get("hex")?.as_str()?;
+    if hex.len() != PACKET_LEN * 2 {
+        return None;
+    }
+    let mut out = [0u8; PACKET_LEN];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn handle_client(stream: UnixStream, hub: Arc<Hub>) {
+    let id = hub.next_client.fetch_add(1, Ordering::Relaxed);
+    let (out_tx, out_rx) = bounded::<Arc<Vec<u8>>>(8);
+    let Ok(wstream) = stream.try_clone() else {
+        return;
+    };
+    thread::Builder::new()
+        .name(format!("kvm-bus-w{id}"))
+        .spawn(move || {
+            let mut w = BufWriter::new(wstream);
+            for msg in out_rx {
+                if w.write_all(&msg).is_err() {
+                    break;
+                }
+                let _ = w.flush();
+            }
+        })
+        .ok();
+
+    if let Ok(mut list) = hub.clients.lock() {
+        list.push(ClientHandle {
+            id,
+            tx: out_tx.clone(),
+            codec: Mutex::new(Codec::None),
+        });
+    }
+    log::info!("总线：客户端 #{id} 接入（当前 {} 个）", client_count(&hub));
+    // 先把当前状态推一份，客户端不用等下一秒。
+    let _ = out_tx.send(json_msg(&snapshot(&hub)));
+
+    let reader = BufReader::new(stream);
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        match v["cmd"].as_str().unwrap_or("") {
+            "packet" | "urgent" => {
+                if let Some(p) = decode_packet(&v) {
+                    let urgent = v["urgent"].as_bool().unwrap_or(v["cmd"] == "urgent");
+                    if urgent {
+                        hub.service.send_urgent(p);
+                    } else {
+                        hub.service.send(p);
+                    }
+                }
+            }
+            "connect" => hub.service.set_connect(v["on"].as_bool().unwrap_or(true)),
+            "refresh" => hub.service.refresh_devices(),
+            "switch" => hub.service.query_switch(),
+            "status" => {
+                let _ = out_tx.send(json_msg(&snapshot(&hub)));
+            }
+            "frames" => {
+                let codec = match v["codec"].as_str().unwrap_or("raw") {
+                    "none" => Codec::None,
+                    "jpeg" => Codec::Jpeg,
+                    _ => Codec::Raw,
+                };
+                if let Ok(list) = hub.clients.lock() {
+                    for c in list.iter() {
+                        if c.id == id {
+                            if let Ok(mut slot) = c.codec.lock() {
+                                *slot = codec;
+                            }
+                        }
+                    }
+                }
+            }
+            "shutdown" => {
+                hub.service.shutdown();
+            }
+            "quit" => {
+                hub.quit.store(true, Ordering::Relaxed);
+                break;
+            }
+            "stop" => break,
+            _ => {}
+        }
+    }
+    if let Ok(mut list) = hub.clients.lock() {
+        list.retain(|c| c.id != id);
+    }
+    log::info!("总线：客户端 #{id} 断开（剩 {} 个）", client_count(&hub));
+}
+
+fn client_count(hub: &Hub) -> usize {
+    hub.clients.lock().map(|l| l.len()).unwrap_or(0)
+}
+
+/// RGBA → JPEG（给网页/远程客户端，省一个数量级的带宽）。
+fn encode_jpeg(frame: &Frame, quality: u8) -> Option<Vec<u8>> {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{ExtendedColorType, ImageEncoder};
+    let mut rgb = Vec::with_capacity(frame.width * frame.height * 3);
+    for px in frame.rgba.chunks_exact(4) {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, quality)
+        .write_image(
+            &rgb,
+            frame.width as u32,
+            frame.height as u32,
+            ExtendedColorType::Rgb8,
+        )
+        .ok()?;
+    Some(out)
+}
+
+/// 起采集卡：配置里指定的那台优先，否则第一台。
+fn start_camera(cfg: &Config, notify: Notify) -> Option<VideoLink> {
+    let cams = video::list_cameras().ok()?;
+    if cams.is_empty() {
+        return None;
+    }
+    let entry = cams
+        .iter()
+        .find(|c| match cfg.camera.as_deref() {
+            Some(name) if !name.is_empty() => c.display().contains(name),
+            _ => true,
+        })
+        .or_else(|| cams.first())?
+        .clone();
+    match VideoLink::start(entry, notify) {
+        Ok(link) => Some(link),
+        Err(e) => {
+            log::warn!("daemon 启动采集失败：{e:#}");
+            None
+        }
+    }
+}
+
+/// 跑 daemon：独占硬件 + 监听 socket，直到进程被杀。
+pub fn run_daemon() -> Result<()> {
+    let path = socket_path();
+    if daemon_running() {
+        bail!(
+            "已经有一个 daemon 在运行（{}），不要重复启动",
+            path.display()
+        );
+    }
+    let _ = fs::remove_file(&path);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("无法创建目录 {}", dir.display()))?;
+    }
+    let listener =
+        UnixListener::bind(&path).with_context(|| format!("无法监听 {}", path.display()))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("无法设置 {} 的权限", path.display()))?;
+
+    let shared = Arc::new(Shared::new(Arc::new(|| {})));
+    let service = Arc::new(UsbService::start(Arc::clone(&shared))?);
+    service.set_connect(true);
+    for _ in 0..30 {
+        if shared.is_connected() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    service.refresh_devices();
+
+    let cfg = Config::load();
+    let video_link = start_camera(&cfg, Arc::new(|| {}));
+    let video_shared = video_link.as_ref().map(|l| Arc::clone(&l.shared));
+
+    let hub = Arc::new(Hub {
+        service: Arc::clone(&service),
+        shared: Arc::clone(&shared),
+        video: Mutex::new(video_shared),
+        clients: Mutex::new(Vec::new()),
+        next_client: AtomicU64::new(1),
+        started: Instant::now(),
+        quit: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    shared.log(format!("daemon 已启动，监听 {}", path.display()));
+    println!("KVM Card Mini daemon 已启动：{}", path.display());
+    println!("按 Ctrl+C 退出。");
+    log::info!("daemon 监听 {}", path.display());
+
+    // 帧泵：取最新帧 → 广播给所有客户端（同一帧只序列化一次）
+    if let Some(link) = video_link {
+        let hub = Arc::clone(&hub);
+        let shared_v = Arc::clone(&link.shared);
+        thread::Builder::new()
+            .name("kvm-bus-frames".into())
+            .spawn(move || {
+                // 采集链路的持有者：这里不能把它 drop 掉，否则采集线程立刻退出
+                let _keep_link = link;
+                let mut last_seq = 0u64;
+                loop {
+                    thread::sleep(Duration::from_millis(3));
+                    let Some(frame) = shared_v.take() else {
+                        continue;
+                    };
+                    if frame.seq == last_seq || client_count(&hub) == 0 {
+                        continue;
+                    }
+                    last_seq = frame.seq;
+
+                    let (mut raw_n, mut jpeg_n) = (0usize, 0usize);
+                    if let Ok(list) = hub.clients.lock() {
+                        for c in list.iter() {
+                            match c.codec.lock().map(|g| *g) {
+                                Ok(Codec::Raw) => raw_n += 1,
+                                Ok(Codec::Jpeg) => jpeg_n += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    let mut raw_msg: Option<Arc<Vec<u8>>> = None;
+                    let mut jpeg_msg: Option<Arc<Vec<u8>>> = None;
+                    if raw_n > 0 {
+                        let mut payload = Vec::with_capacity(17 + frame.rgba.len());
+                        payload.extend_from_slice(&frame.seq.to_be_bytes());
+                        payload.extend_from_slice(&(frame.width as u32).to_be_bytes());
+                        payload.extend_from_slice(&(frame.height as u32).to_be_bytes());
+                        payload.push(0); // 0 = 原始 RGBA
+                        payload.extend_from_slice(&frame.rgba);
+                        raw_msg = Some(frame_msg_owned(payload));
+                    }
+                    if jpeg_n > 0 {
+                        if let Some(jpeg) = encode_jpeg(&frame, 80) {
+                            let mut payload = Vec::with_capacity(17 + jpeg.len());
+                            payload.extend_from_slice(&frame.seq.to_be_bytes());
+                            payload.extend_from_slice(&(frame.width as u32).to_be_bytes());
+                            payload.extend_from_slice(&(frame.height as u32).to_be_bytes());
+                            payload.push(1); // 1 = JPEG
+                            payload.extend_from_slice(&jpeg);
+                            jpeg_msg = Some(frame_msg_owned(payload));
+                        }
+                    }
+                    if raw_msg.is_none() && jpeg_msg.is_none() {
+                        continue;
+                    }
+                    if let Ok(list) = hub.clients.lock() {
+                        for c in list.iter() {
+                            let codec = c.codec.lock().map(|g| *g).unwrap_or(Codec::None);
+                            match codec {
+                                Codec::Raw => {
+                                    if let Some(m) = &raw_msg {
+                                        push_handle(c, Arc::clone(m));
+                                    }
+                                }
+                                Codec::Jpeg => {
+                                    if let Some(m) = &jpeg_msg {
+                                        push_handle(c, Arc::clone(m));
+                                    }
+                                }
+                                Codec::None => {}
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+    }
+
+    // 状态泵：1 秒一次（外加变化时靠客户端主动 `status`）
+    {
+        let hub = Arc::clone(&hub);
+        thread::Builder::new()
+            .name("kvm-bus-status".into())
+            .spawn(move || loop {
+                thread::sleep(Duration::from_millis(1000));
+                if client_count(&hub) == 0 {
+                    continue;
+                }
+                broadcast(&hub, json_msg(&snapshot(&hub)));
+            })
+            .ok();
+    }
+
+    listener.set_nonblocking(true)?;
+    while !hub.quit.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let hub2 = Arc::clone(&hub);
+                thread::Builder::new()
+                    .name("kvm-bus-client".into())
+                    .spawn(move || handle_client(stream, hub2))
+                    .ok();
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(120));
+            }
+            Err(e) => {
+                log::warn!("总线 accept 失败：{e}");
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+    let _ = fs::remove_file(&socket_path());
+    println!("daemon 已退出。");
+    Ok(())
+}
+
+/// daemon 是否在跑（能连上就算）。
+pub fn daemon_running() -> bool {
+    let path = socket_path();
+    if !path.exists() {
+        return false;
+    }
+    UnixStream::connect(&path).is_ok()
+}
+
+// ---------------------------------------------------------------- 客户端
+
+/// 到 daemon 的连接。所有方法都可以从任意线程调，内部加锁。
+pub struct BusClient {
+    shared: Arc<Shared>,
+    video: Arc<VideoShared>,
+    /// 断线重连时会换新的句柄，所以是 Option
+    stream: Arc<Mutex<Option<UnixStream>>>,
+    notify: Notify,
+    frames_on: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BusClient {
+    /// 连本机 daemon；没有 daemon 就返回 None（调用方退回单机模式）。
+    pub fn connect(shared: Arc<Shared>, notify: Notify) -> Result<Option<Self>> {
+        let path = socket_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let stream = match UnixStream::connect(&path) {
+            Ok(s) => s,
+            Err(_) => return Ok(None),
+        };
+        let video = Arc::new(VideoShared::new());
+        let reader = stream
+            .try_clone()
+            .context("无法复制 socket 句柄")?;
+        let sh = Arc::clone(&shared);
+        let vd = Arc::clone(&video);
+        let nt = Arc::clone(&notify);
+        let slot = Arc::new(Mutex::new(Some(stream)));
+        let slot2 = Arc::clone(&slot);
+        let frames_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let frames_on2 = Arc::clone(&frames_on);
+        thread::Builder::new()
+            .name("kvm-bus-read".into())
+            .spawn(move || {
+                let mut r = Some(reader);
+                loop {
+                    if let Some(stream) = r.take() {
+                        client_loop(stream, &sh, &vd, &nt);
+                    }
+                    // daemon 断了（重启/退出）：隔一会儿重连，画面自己会恢复
+                    thread::sleep(Duration::from_millis(1500));
+                    match UnixStream::connect(socket_path()) {
+                        Ok(s) => {
+                            if let Ok(clone) = s.try_clone() {
+                                if let Ok(mut g) = slot2.lock() {
+                                    *g = Some(s);
+                                }
+                                r = Some(clone);
+                                if frames_on2.load(Ordering::Relaxed) {
+                                    if let Ok(mut g) = slot2.lock() {
+                                        if let Some(stream) = g.as_mut() {
+                                            let _ = stream.write_all(
+                                                b"{\"cmd\":\"frames\",\"codec\":\"raw\"}\n",
+                                            );
+                                        }
+                                    }
+                                }
+                                vd.set_error(None);
+                            }
+                        }
+                        Err(_) => {
+                            if vd.error().is_none() {
+                                vd.set_error(Some("与 daemon 的连接断开了，正在重连…".into()));
+                                (nt)();
+                            }
+                        }
+                    }
+                }
+            })
+            .context("无法创建总线接收线程")?;
+        Ok(Some(Self {
+            shared,
+            video,
+            stream: slot,
+            notify,
+            frames_on,
+        }))
+    }
+
+    pub fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+
+    pub fn video(&self) -> Arc<VideoShared> {
+        // 本机 GUI/录像要的是原样画面，用未压缩 RGBA
+        self.request_frames(true);
+        (self.notify)();
+        Arc::clone(&self.video)
+    }
+
+    fn request(&self, v: Value) -> bool {
+        let mut line = v.to_string();
+        line.push('\n');
+        match self.stream.lock() {
+            Ok(mut s) => match s.as_mut() {
+                Some(stream) => stream.write_all(line.as_bytes()).is_ok(),
+                None => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    pub fn send_packet(&self, packet: [u8; PACKET_LEN], urgent: bool) -> bool {
+        let hex: String = packet.iter().map(|b| format!("{b:02x}")).collect();
+        self.request(json!({"cmd": "packet", "hex": hex, "urgent": urgent}))
+    }
+
+    pub fn set_connect(&self, on: bool) {
+        let _ = self.request(json!({"cmd": "connect", "on": on}));
+    }
+
+    pub fn refresh_devices(&self) {
+        let _ = self.request(json!({"cmd": "refresh"}));
+    }
+
+    pub fn query_switch(&self) {
+        let _ = self.request(json!({"cmd": "switch"}));
+    }
+
+    pub fn request_status(&self) {
+        let _ = self.request(json!({"cmd": "status"}));
+    }
+
+    /// 让 daemon 开始给自己推帧。`raw` = 未压缩 RGBA（本机用），否则 JPEG。
+    pub fn request_frames(&self, raw: bool) {
+        if !self.frames_on.swap(true, Ordering::Relaxed) {
+            let codec = if raw { "raw" } else { "jpeg" };
+            let _ = self.request(json!({"cmd": "frames", "codec": codec}));
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.request(json!({"cmd": "shutdown"}));
+    }
+
+    pub fn stop(&self) {
+        let _ = self.request(json!({"cmd": "stop"}));
+    }
+
+    /// 让 daemon 整体退出（`--stop-daemon` 用）。
+    pub fn quit_daemon(&self) {
+        let _ = self.request(json!({"cmd": "quit"}));
+    }
+}
+
+fn apply_status(shared: &Shared, v: &Value) {
+    shared
+        .connected
+        .store(v["connected"].as_bool().unwrap_or(false), Ordering::Relaxed);
+    if let Some(n) = v["packets"].as_u64() {
+        shared.packets_sent.store(n, Ordering::Relaxed);
+    }
+    if let Ok(mut slot) = shared.status.lock() {
+        *slot = v["mcu"].as_object().map(|m| StatusReport {
+            leds: m["leds"].as_u64().unwrap_or(0) as u8,
+            flags: m["flags"].as_u64().unwrap_or(0) as u8,
+            led_auto: m["led_auto"].as_bool().unwrap_or(true),
+        });
+    }
+    if let Ok(mut slot) = shared.switch.lock() {
+        *slot = v["switch"].as_object().map(|m| SwitchReport {
+            power: m["power"].as_bool().unwrap_or(false),
+            direction_target: m["dir"].as_bool().unwrap_or(false),
+            enabled: m["enabled"].as_bool().unwrap_or(true),
+        });
+    }
+    if let Ok(mut slot) = shared.error.lock() {
+        *slot = v["error"].as_str().map(|s| s.to_string());
+    }
+    if let Some(lines) = v["log"].as_array() {
+        let mut list: Vec<String> = lines
+            .iter()
+            .filter_map(|l| l.as_str().map(|s| s.to_string()))
+            .collect();
+        list.drain(..list.len().saturating_sub(200));
+        if let Ok(mut slot) = shared.log.lock() {
+            *slot = list.into();
+        }
+    }
+    if let Some(arr) = v["devices"].as_array() {
+        let list: Vec<DeviceEntry> = arr
+            .iter()
+            .map(|d| DeviceEntry {
+                path: d["path"].as_str().unwrap_or_default().to_string(),
+                interface: d["interface"].as_u64().unwrap_or(0) as i32,
+                serial: d["serial"].as_str().map(|s| s.to_string()),
+                manufacturer: d["manufacturer"].as_str().map(|s| s.to_string()),
+                product: d["product"].as_str().map(|s| s.to_string()),
+            })
+            .collect();
+        // 只在设备列表真变了才回灌，否则每秒一次状态推送会把 UI 日志刷爆
+        let same = {
+            let cur = shared.devices();
+            cur.len() == list.len()
+                && cur.iter().zip(list.iter()).all(|(a, b)| {
+                    a.path == b.path && a.interface == b.interface
+                })
+        };
+        if !same {
+            shared.set_devices(list);
+        }
+    }
+    shared.version.fetch_add(1, Ordering::Relaxed);
+}
+
+fn client_loop(mut r: UnixStream, shared: &Shared, video: &VideoShared, notify: &Notify) {
+    let mut head = [0u8; 5];
+    loop {
+        if r.read_exact(&mut head).is_err() {
+            video.set_error(Some("与 daemon 的连接断开了，正在重连…".into()));
+            (notify)();
+            return;
+        }
+        let ty = head[0];
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        if len > 256 * 1024 * 1024 {
+            return;
+        }
+        let mut payload = vec![0u8; len];
+        if r.read_exact(&mut payload).is_err() {
+            return;
+        }
+        match ty {
+            MSG_JSON => {
+                if let Ok(v) = serde_json::from_slice::<Value>(&payload) {
+                    apply_status(shared, &v);
+                    // 画面统计（fps / 格式）跟着状态一起同步，状态条才对得住
+                    if let Some(n) = v["video"]["fps"].as_u64() {
+                        video.fps.store(n as u32, Ordering::Relaxed);
+                    }
+                    if let Some(fmt) = v["video"]["format"].as_str() {
+                        if video.format().as_deref() != Some(fmt) {
+                            video.set_format(Some(fmt.to_string()));
+                        }
+                    }
+                    (notify)();
+                }
+            }
+            MSG_FRAME => {
+                if payload.len() < 17 {
+                    continue;
+                }
+                let seq = u64::from_be_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
+                let w = u32::from_be_bytes(payload[8..12].try_into().unwrap_or([0; 4])) as usize;
+                let h = u32::from_be_bytes(payload[12..16].try_into().unwrap_or([0; 4])) as usize;
+                let codec = payload[16];
+                let rgba = if codec == 0 {
+                    let data = payload[17..].to_vec();
+                    if data.len() != w * h * 4 {
+                        continue;
+                    }
+                    data
+                } else {
+                    match image::load_from_memory_with_format(
+                        &payload[17..],
+                        image::ImageFormat::Jpeg,
+                    ) {
+                        Ok(img) => img.to_rgba8().into_raw(),
+                        Err(_) => continue,
+                    }
+                };
+                video.publish(Frame {
+                    width: w,
+                    height: h,
+                    rgba,
+                    seq,
+                });
+                (notify)();
+            }
+            _ => {}
+        }
+    }
+}
+
+
+
+/// 后台拉起一个 daemon（GUI / --web / --mcp 在发现没有 daemon 时自动调用）。
+pub fn spawn_daemon() -> Result<()> {
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe().context("无法定位自身可执行文件")?;
+    let log_path = Config::path()
+        .parent()
+        .map(|d| d.join("daemon.log"))
+        .unwrap_or_else(|| std::env::temp_dir().join("kvm-daemon.log"));
+    let out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok();
+    let err = out.as_ref().and_then(|f| f.try_clone().ok());
+    let mut cmd = Command::new(exe);
+    cmd.arg("--daemon")
+        .stdin(Stdio::null())
+        .stdout(out.map(Stdio::from).unwrap_or_else(Stdio::null))
+        .stderr(err.map(Stdio::from).unwrap_or_else(Stdio::null));
+    cmd.spawn().context("无法启动 daemon 进程")?;
+    Ok(())
+}
+
+
+/// 让正在跑的 daemon 退出（`--stop-daemon`）。
+pub fn stop_daemon() -> Result<()> {
+    let path = socket_path();
+    if !path.exists() {
+        bail!("没有 daemon 在运行");
+    }
+    let mut stream = UnixStream::connect(&path).context("无法连接 daemon")?;
+    stream.write_all(b"{\"cmd\":\"quit\"}\n")?;
+    stream.flush()?;
+    // 等 socket 消失，最多 3 秒
+    for _ in 0..30 {
+        if !path.exists() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}

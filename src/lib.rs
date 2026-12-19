@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod audio;
+pub mod bus;
 pub mod config;
 pub mod input;
 pub mod keymap;

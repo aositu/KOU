@@ -33,6 +33,14 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--probe") {
         return usb::probe();
     }
+    if args.iter().any(|a| a == "--daemon") {
+        return kvm_card_mini::bus::run_daemon();
+    }
+    if args.iter().any(|a| a == "--stop-daemon") {
+        kvm_card_mini::bus::stop_daemon()?;
+        println!("daemon 已停止。");
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--web") {
         return run_web(&args);
     }
