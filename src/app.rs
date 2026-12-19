@@ -399,6 +399,7 @@ impl App {
     }
 
     pub fn toggle_recording(&mut self) {
+        log::info!("录制开关被触发，当前 recording={}", self.is_recording());
         if self.is_recording() {
             self.stop_recording();
         } else {
@@ -462,8 +463,10 @@ impl App {
 
     pub fn stop_recording(&mut self) {
         let Some(rec) = self.recorder.take() else {
+            log::info!("停止录制：本来就没在录");
             return;
         };
+        log::info!("停止录制：开始收尾（{} 帧）", rec.frames());
         let frames = rec.frames();
         let dropped = rec.dropped();
         match rec.finish() {
@@ -890,6 +893,23 @@ impl App {
         }
         self.side_panel(ui, window);
         self.video_panel(ui);
+        // 录制中给整个窗口描一圈红边，切到别的窗口回来也能一眼看出还在录
+        if self.is_recording() {
+            let ctx = ui.ctx();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("rec-frame"),
+            ));
+            let rect = ctx.content_rect().shrink(1.5);
+            painter.rect_filled(rect, 0.0, Color32::TRANSPARENT);
+            painter.rect_stroke(
+                rect,
+                0.0,
+                egui::Stroke::new(3.0, BAD),
+                egui::StrokeKind::Inside,
+            );
+            ctx.request_repaint();
+        }
         self.ui_wants_keyboard = ui.ctx().egui_wants_keyboard_input();
     }
 
