@@ -11,7 +11,8 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let w: u32 = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(1920);
     let h: u32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(1080);
-    let want = CameraFormat::new(Resolution::new(w, h), FrameFormat::YUYV, 30);
+    let fps: u32 = std::env::args().nth(3).and_then(|v| v.parse().ok()).unwrap_or(30);
+    let want = CameraFormat::new(Resolution::new(w, h), FrameFormat::YUYV, fps);
     let req = RequestedFormat::new::<RgbAFormat>(RequestedFormatType::Closest(want));
     let mut cam = Camera::with_backend(idx, req, ApiBackend::AVFoundation)?;
     println!("协商结果：{:?}", cam.camera_format());
