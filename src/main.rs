@@ -11,19 +11,8 @@
 //!   kvm-card-mini --selftest-input 真发一遍键鼠报文
 //!   kvm-card-mini --help      帮助
 
-mod app;
-mod audio;
-mod config;
-mod input;
-mod keymap;
-mod mcp;
-mod offmain;
-mod protocol;
-mod record;
-mod record_audio;
-mod shot;
-mod usb;
-mod video;
+// 核心逻辑都在 lib（src/lib.rs）里，这里只保留桌面入口。
+use kvm_card_mini::{app, audio, config, mcp, record, shot, usb, video};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -177,7 +166,7 @@ fn record_test(secs: u64) -> Result<()> {
         println!("  没有找到摄像头");
         return Ok(());
     };
-    let notify: crate::app::Notify = Arc::new(|| {});
+    let notify: app::Notify = Arc::new(|| {});
     let link = video::VideoLink::start(cam, notify)?;
     // 等第一帧，拿到真实分辨率
     let mut first = None;
@@ -253,7 +242,7 @@ fn shot_once() -> Result<()> {
         return Ok(());
     };
     println!("  打开：{}", cam.display());
-    let notify: crate::app::Notify = Arc::new(|| {});
+    let notify: app::Notify = Arc::new(|| {});
     let link = video::VideoLink::start(cam, notify)?;
     let mut waited = Duration::ZERO;
     loop {
