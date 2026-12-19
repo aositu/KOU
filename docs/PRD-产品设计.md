@@ -356,6 +356,19 @@ idle --start--> starting(等音频锚点≤400ms) --> recording --stop--> finali
 - 快捷键 `Cmd+Shift+R` 语义不变，只是目标换成了核心服务。
 - 网页/手机：只给"开始/停止 + 时长"，不暴露码率等参数（默认值走设备配置）。
 
+## C6 实施状态（2026-12-19，已完成并实测）
+
+C1–C5 全部落地：录制跑在核心服务专用线程 `kvm-rec`（`Recorder` 非 Send，不能进 `Arc<Hub>`），
+帧经 6 格队列转入、`try_send` 满了就丢新帧且计入 `dropped`；GUI 与网页都只发命令、读快照。
+协议与本文一致（`{"cmd":"record","action":"start|stop"}`、`/api/record?action=…`、快照里的 `record` 字段、
+结束广播 `{"ev":"record_done",…}`）。
+
+实测：核心服务/GUI/网页三条触发路径各录 6 秒 → 353、241 帧、丢 0、H.264+AAC、时长 5.79–5.81s。
+踩坑与修法见 `docs/服务器端录制.md`（**PTS 必须取帧采集时刻**，否则队列积压会让时间戳重复，
+AVAssetWriter 报 -16364 并在第 6 帧中止）。
+
+尚未做：C4 的"每 2 秒 flush"（AVAssetWriter 自己按段写，未单独 flush）、多设备并发录制。
+
 ---
 
 # 附录 D · Android 自用版范围（路线 C）
