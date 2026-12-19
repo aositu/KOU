@@ -273,7 +273,7 @@ async fn run_standalone(opts: WebOptions) -> Result<()> {
 }
 
 /// 本机对外 IPv4（拿不到就回落到 127.0.0.1）。
-fn local_ip() -> Option<String> {
+pub fn local_ip() -> Option<String> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("8.8.8.8:80").ok()?;
     let ip = sock.local_addr().ok()?.ip();

@@ -402,18 +402,30 @@ fn open_device_raw() -> Result<HidDevice> {
 
 fn map_open_error(e: &hidapi::HidError) -> anyhow::Error {
     let text = e.to_string();
-    if text.to_lowercase().contains("permission")
-        || text.contains("exclusive")
-        || text.contains("denied")
-    {
+    let lower = text.to_lowercase();
+    // macOS 独占失败有两种表现：hidapi 的 "exclusive access" 文案，
+    // 或 IOKit 原始码 kIOReturnExclusiveAccess = 0xE00002C5（十进制 3758097093）。
+    let exclusive = lower.contains("exclusive")
+        || lower.contains("permission")
+        || lower.contains("denied")
+        || lower.contains("0xe00002c5")
+        || lower.contains("e00002c5")
+        || text.contains("3758097093")
+        || lower.contains("kiorreturnexclusiveaccess");
+    if exclusive {
         anyhow!(
-            "无法打开 KVM 卡（{text}）。可能被其它程序占用：\
-             关掉浏览器里的 WebUSB 页面或旧版客户端再试。"
+            "KVM 卡被另一个进程独占了，打不开（{text}）。\n\
+             同一张卡同一时间只能有一个进程持有。最常见的情况：\n\
+             · 桌面端（KVM Card Mini.app）正在运行 —— 网页访问请在桌面端左侧栏\
+              「远程访问（浏览器）」里打开，这样桌面端和浏览器共用同一个核心服务；\n\
+             · 另开了一个 --web --standalone / --mcp 进程 —— 先退掉它；\n\
+             · 旧版进程没退干净 —— 执行 `pkill -f kvm-card-mini` 后重试。\n\
+             查当前是谁持卡：`lsof | grep -i KVM` 或活动监视器里搜 kvm-card-mini。"
         )
     } else {
         anyhow!(
-            "没有找到可用的 KVM 卡（VID:PID = {VENDOR_ID:04X}:{PRODUCT_ID:04X}）：{text}。\
-             请确认卡片已插好。"
+            "没有找到可用的 KVM 卡（VID:PID = {VENDOR_ID:04X}:{PRODUCT_ID:04X}）：{text}。\n\
+             请确认卡片已插好，且没有别的程序把它拔走。"
         )
     }
 }

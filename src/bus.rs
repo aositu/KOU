@@ -935,6 +935,20 @@ pub fn run_core() -> Result<()> {
 }
 
 ///核心服务是否在跑（能连上就算）。
+/// 往核心服务发一行 JSON 命令（不建立长期订阅，发完就断）。
+/// 给命令行入口用：`--web` 要让核心服务按新配置重启网页监听，但自己不需要收帧。
+pub fn send_cmd(line: &str) -> bool {
+    let path = socket_path();
+    let Ok(mut stream) = UnixStream::connect(&path) else {
+        return false;
+    };
+    use std::io::Write;
+    stream
+        .write_all(line.as_bytes())
+        .and_then(|_| stream.write_all(b"\n"))
+        .is_ok()
+}
+
 pub fn core_running() -> bool {
     let path = socket_path();
     if !path.exists() {

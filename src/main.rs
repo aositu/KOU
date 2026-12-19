@@ -80,7 +80,11 @@ fn main() -> Result<()> {
     run_gui()
 }
 
-/// `--web` 入口：起网页服务（HID 独占，别和 GUI/MCP 同时开）。
+/// `--web` 入口。
+///
+/// 默认**不起第二个进程持卡**：优先让核心服务去监听（核心服务本来就在跑、
+/// 已经持有 KVM 卡和采集卡），这样「桌面端 + 浏览器 + MCP」共用一份设备。
+/// 只有显式加 `--standalone`，才回到"自己持卡自己监听"的老行为。
 fn run_web(args: &[String]) -> Result<()> {
     let get = |name: &str| -> Option<String> {
         args.iter()
@@ -93,11 +97,137 @@ fn run_web(args: &[String]) -> Result<()> {
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(7788);
     let token = get("--token").unwrap_or_default();
+    let standalone = args.iter().any(|a| a == "--standalone");
+    let lan = host != "127.0.0.1" && host != "localhost";
     // 绑到 0.0.0.0 却又不设 token 等于把机器交出去，直接拒绝
-    if host != "127.0.0.1" && host != "localhost" && token.is_empty() {
+    if lan && token.is_empty() {
         anyhow::bail!("对外监听必须带 --token <字符串>，否则任何人都能控制这台机器");
     }
-    kvm_card_mini::web::serve(kvm_card_mini::web::WebOptions { host, port, token })
+
+    if standalone {
+        if kvm_card_mini::bus::core_running() {
+            anyhow::bail!(
+                "核心服务正在运行，它已经持有了 KVM 卡。\n\
+                 --standalone 会再抢一次设备，必然失败（IOKit 独占，0xE00002C5）。\n\
+                 三选一：\n\
+                 · 去掉 --standalone（推荐）：网页访问由核心服务提供，和桌面端共用设备；\n\
+                 · 先 `{} --stop-core`，再 --standalone；\n\
+                 · 关掉桌面端后重试。",
+                std::env::args().next().unwrap_or_default()
+            );
+        }
+        return kvm_card_mini::web::serve(kvm_card_mini::web::WebOptions { host, port, token });
+    }
+
+    // 默认路径：让核心服务来监听
+    match web_via_core(&host, port, &token) {
+        Ok(url) => {
+            println!("网页访问已交给核心服务：{url}");
+            println!("（核心服务在后台常驻，本命令可以直接关掉窗口；桌面端关掉后浏览器仍可用）");
+            Ok(())
+        }
+        Err(e) => {
+            // 核心服务都拉不起来，才回落到"自己持卡"，并把原因说清楚
+            eprintln!("核心服务不可用：{e:#}");
+            eprintln!("改为本进程直接持卡监听（同一时间只能有一个进程用卡）。");
+            kvm_card_mini::web::serve(kvm_card_mini::web::WebOptions { host, port, token })
+        }
+    }
+}
+
+/// 让核心服务按这次命令行参数开网页监听，返回可直接访问的 URL。
+///
+/// 为什么要写进配置：核心服务的监听参数（端口/token/是否对外）都从配置读，
+/// `web restart` 会重读配置再对齐监听。命令行显式给的参数就落进配置，
+/// 桌面端「远程访问（浏览器）」面板也会同步显示成打开状态。
+fn web_via_core(host: &str, port: u16, token: &str) -> Result<String> {
+    use kvm_card_mini::{bus, config::Config, web};
+
+    if !bus::core_running() {
+        let _ = bus::spawn_core();
+        let mut up = false;
+        for _ in 0..60 {
+            if bus::core_running() {
+                up = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !up {
+            anyhow::bail!(
+                "6 秒内没能拉起核心服务。看日志：{}",
+                Config::path()
+                    .parent()
+                    .map(|d| d.join("core.log").display().to_string())
+                    .unwrap_or_else(|| "core.log".into())
+            );
+        }
+    }
+
+    let mut cfg = Config::load();
+    cfg.web_enabled = true;
+    cfg.web_port = port;
+    if !token.is_empty() {
+        cfg.web_token = token.to_string();
+    }
+    cfg.ensure_web_token();
+    cfg.web_allow_lan = host != "127.0.0.1" && host != "localhost";
+    cfg.save().context("写入配置失败")?;
+    let token = cfg.web_token.clone();
+
+    if !bus::send_cmd(r#"{"cmd":"web","action":"restart"}"#) {
+        anyhow::bail!("连不上核心服务，命令没发出去");
+    }
+
+    // 等它真正监听上（端口可能被占，这时 /api/status 一直不通）
+    let mut last_err = String::new();
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        match probe_http(port, &token) {
+            Ok(true) => {
+                let shown_host = if cfg.web_allow_lan {
+                    web::local_ip().unwrap_or_else(|| "127.0.0.1".into())
+                } else {
+                    "127.0.0.1".to_string()
+                };
+                return Ok(format!("http://{shown_host}:{port}/?t={token}"));
+            }
+            Ok(false) => last_err = "token 不对（401）".into(),
+            Err(e) => last_err = e,
+        }
+    }
+    anyhow::bail!(
+        "核心服务没有把网页服务拉起来（{last_err}）。\n\
+         常见原因：端口 {port} 被别的程序占了，或核心服务里已经开着另一个端口。\n\
+         看日志：{}",
+        Config::path()
+            .parent()
+            .map(|d| d.join("core.log").display().to_string())
+            .unwrap_or_else(|| "core.log".into())
+    )
+}
+
+/// 探一下网页服务是否已经在监听：`Ok(true)` 表示 200，`Ok(false)` 表示 401。
+fn probe_http(port: u16, token: &str) -> std::result::Result<bool, String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let addr = format!("127.0.0.1:{port}");
+    let mut s = TcpStream::connect(&addr).map_err(|e| e.to_string())?;
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(800)));
+    let req = format!(
+        "GET /api/status?t={token} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut buf = [0u8; 128];
+    let n = s.read(&mut buf).map_err(|e| e.to_string())?;
+    let head = String::from_utf8_lossy(&buf[..n]);
+    if head.contains(" 200 ") {
+        Ok(true)
+    } else if head.contains(" 401 ") {
+        Ok(false)
+    } else {
+        Err("返回了非预期响应".into())
+    }
 }
 
 /// 日志同时写 stderr 和 `~/Library/Logs/KVM Card Mini.log`。
@@ -162,6 +292,11 @@ fn print_help() {
   {bin} --audio-probe    打开采集卡的 UAC 输入 3 秒，看能否收到被控机声音
   {bin} --shot-once      取一帧存 PNG（验证截图链路，不开窗口）
   {bin} --record-test N  录 N 秒视频（验证硬编链路，默认 5 秒）
+  {bin} --web           打开网页访问（默认交给核心服务，和桌面端共用同一张卡）
+                      可加 --port N / --token T / --host 0.0.0.0
+                      加 --standalone 才自己持卡监听（要和核心服务/桌面端错开）
+  {bin} --core          只跑核心服务（GUI/网页/MCP 共用；一般由程序自动拉起）
+  {bin} --stop-core     停掉后台核心服务
   {bin} --mcp            MCP 服务端（stdio JSON-RPC，给 AI 客户端接）
   {bin} -V, --version  版本
   {bin} -h, --help     本帮助
@@ -174,7 +309,10 @@ fn print_help() {
 首次使用注意:
   1. 摄像头权限只对 .app 包生效；用 `cargo run` 直接跑会被 TCC 拒绝。
      请用 scripts/bundle.sh 生成 KVM Card Mini.app，从那里启动。
-  2. 如果浏览器里开着 WebUSB 页面，会占住接口 0，本程序将无法连接。",
+  2. 同一张 KVM 卡同一时间只能被一个进程持有（macOS IOKit 独占，
+     报 0xE00002C5 / exclusive access 就是这个原因）。
+     桌面端、网页、MCP 共用同一个「核心服务」，所以正常用法是：
+     桌面端开着 → 在它左侧栏打开「远程访问（浏览器）」，或命令行跑 --web。",
         title = APP_TITLE,
         ver = env!("CARGO_PKG_VERSION"),
         bin = std::env::args()
