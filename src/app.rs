@@ -85,6 +85,8 @@ pub struct App {
     last_abs_send: Instant,
     last_rel_flush: Instant,
     held_mods: u8,
+    /// 每个按下的键何时按下，用于保证最小保持时长。
+    key_down_at: std::collections::HashMap<KeyCode, Instant>,
 
     // —— 记录 ——
     pub config: Config,
@@ -99,7 +101,8 @@ pub struct App {
     show_log: bool,
     fullscreen: bool,
     toast: Option<(String, Instant)>,
-    ui_wants_keyboard: bool,
+    /// 侧栏里真正吃键盘的控件（多行输入框 / 可键入的数字框）当前有焦点。
+    text_focus: bool,
     pasting: Arc<AtomicBool>,
     pub should_quit: bool,
     devices_version: u64,
@@ -145,6 +148,7 @@ impl App {
             last_abs_send: Instant::now() - MOUSE_SEND_INTERVAL,
             last_rel_flush: Instant::now(),
             held_mods: 0,
+            key_down_at: std::collections::HashMap::new(),
             config,
             audio: None,
             next_audio_try: None,
@@ -155,7 +159,7 @@ impl App {
             show_log: false,
             fullscreen: false,
             toast: None,
-            ui_wants_keyboard: false,
+            text_focus: false,
             pasting: Arc::new(AtomicBool::new(false)),
             should_quit: false,
             devices_version: u64::MAX,
@@ -222,6 +226,7 @@ impl App {
         self.kbd = KeyboardState::new();
         self.mouse.release_all();
         self.held_mods = 0;
+        self.key_down_at.clear();
     }
 
     pub fn reset_mcu(&mut self) {
@@ -624,10 +629,23 @@ impl App {
     // ================= 输入事件（由 winit 转发） =================
 
     fn can_capture_keys(&self) -> bool {
-        self.connected() && self.kbd_enabled && !self.ui_wants_keyboard
+        self.connected() && self.kbd_enabled && !self.text_focus
     }
 
     pub fn on_key(&mut self, code: KeyCode, pressed: bool, repeat: bool) {
+        // 诊断用（KVM_DEBUG_INPUT=1 才开）：键盘“没反应”时，先分清是
+        // 事件没到、还是被我们自己挡了。只打前若干条，避免日志被刷爆。
+        static KEY_DIAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = KEY_DIAG.fetch_add(1, Ordering::Relaxed);
+        if n < 200 && std::env::var_os("KVM_DEBUG_INPUT").is_some() {
+            self.shared.log(format!(
+                "键事件 {code:?} pressed={pressed} repeat={repeat} 连接={} 透传={} 侧栏占键盘={} → {}",
+                self.connected(),
+                self.kbd_enabled,
+                self.text_focus,
+                if self.can_capture_keys() { "转发" } else { "拦下" }
+            ));
+        }
         if repeat && pressed {
             return;
         }
@@ -641,13 +659,36 @@ impl App {
             service.send_urgent(self.kbd.packet());
             return;
         }
-        let changed = if pressed {
-            self.kbd.press(code)
+        if pressed {
+            if self.kbd.press(code) {
+                service.send_urgent(self.kbd.packet());
+            }
+            self.key_down_at.insert(code, Instant::now());
+            return;
+        }
+
+        // 松键：如果按下到松开不足“保持时长”，就把松键报文往后推，
+        // 让被控机的 HID 轮询至少能读到一帧按下。真手打字一般 >60ms，不受影响；
+        // 但自动打字、脚本、快速轻点会短到 1–2ms，原来会被整帧盖掉。
+        let held = self
+            .key_down_at
+            .remove(&code)
+            .map(|t| t.elapsed())
+            .unwrap_or_default();
+        if !self.kbd.release(code) {
+            return;
+        }
+        let packet = self.kbd.packet();
+        let want = Duration::from_millis(self.key_hold_ms.clamp(5, 300) as u64);
+        if held >= want {
+            service.send_urgent(packet);
         } else {
-            self.kbd.release(code)
-        };
-        if changed {
-            service.send_urgent(self.kbd.packet());
+            let wait = want - held;
+            let tx = service.packet_tx();
+            std::thread::spawn(move || {
+                std::thread::sleep(wait);
+                let _ = tx.send_timeout(packet, Duration::from_millis(200));
+            });
         }
     }
 
@@ -906,6 +947,7 @@ impl App {
     // ================= 界面 =================
 
     pub fn paint(&mut self, ui: &mut egui::Ui, window: &Window) {
+        self.text_focus = false;
         self.toolbar(ui, window);
         if self.show_log {
             self.log_panel(ui);
@@ -929,7 +971,9 @@ impl App {
             );
             ctx.request_repaint();
         }
-        self.ui_wants_keyboard = ui.ctx().egui_wants_keyboard_input();
+        // 注意：这里刻意不用 egui_wants_keyboard_input()——它只要「任何控件」有焦点
+        // 就为真，点过一次按钮之后会一直为真，键盘就再也透传不了。
+        // 只有真正吃文本的控件（多行输入框、可键入的数字框）才应该拦键盘。
     }
 
     fn status_badge(ui: &mut egui::Ui, text: &str, on: bool) {
@@ -1122,7 +1166,7 @@ impl App {
         // 键盘为什么没反应，得让人一眼看出来
         if !self.kbd_enabled {
             ui.colored_label(egui::Color32::from_rgb(0xE0, 0xA0, 0x40), "键盘透传已关闭");
-        } else if self.ui_wants_keyboard {
+        } else if self.text_focus {
             ui.colored_label(
                 egui::Color32::from_rgb(0xE0, 0xA0, 0x40),
                 "侧栏输入框正占用键盘，点一下画面再打字",
@@ -1136,15 +1180,16 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("按键保持");
             let mut hold = self.key_hold_ms as i32;
-            if ui
-                .add(
-                    egui::DragValue::new(&mut hold)
-                        .range(5..=300)
-                        .suffix(" ms")
-                        .speed(1.0),
-                )
-                .changed()
-            {
+            let resp = ui.add(
+                egui::DragValue::new(&mut hold)
+                    .range(5..=300)
+                    .suffix(" ms")
+                    .speed(1.0),
+            );
+            if resp.has_focus() {
+                self.text_focus = true;
+            }
+            if resp.changed() {
                 self.key_hold_ms = hold.clamp(5, 300) as u32;
                 self.config.key_hold_ms = self.key_hold_ms;
                 self.save_config();
@@ -1268,12 +1313,15 @@ impl App {
                 .size(11.0)
                 .color(DIM),
         );
-        ui.add(
+        let edit = ui.add(
             egui::TextEdit::multiline(&mut self.clipboard)
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)
                 .hint_text("要发送的文字…"),
         );
+        if edit.has_focus() {
+            self.text_focus = true;
+        }
         let sending = self.pasting.load(Ordering::Relaxed);
         ui.horizontal(|ui| {
             if ui

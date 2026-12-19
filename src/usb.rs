@@ -427,6 +427,15 @@ fn service_loop(rx: Receiver<Msg>, shared: Arc<Shared>) {
                         shared.connected.store(false, Ordering::Relaxed);
                     } else {
                         shared.packets_sent.fetch_add(1, Ordering::Relaxed);
+                        // 诊断开关：KVM_DEBUG_INPUT=1 时把键盘报文原样打进日志，
+                        // 用来判断「报文发对了但被控机没吃到」还是「报文本身不对」。
+                        if std::env::var_os("KVM_DEBUG_INPUT").is_some() {
+                            static PKT_DIAG: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(0);
+                            if p[0] == 0x01 && PKT_DIAG.fetch_add(1, Ordering::Relaxed) < 200 {
+                                shared.log(format!("键盘报文 {:02X?}", &p[..]));
+                            }
+                        }
                     }
                 }
             }
