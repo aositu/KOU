@@ -24,7 +24,6 @@ use crate::config::{self, Config};
 use crate::input::{self, KeyboardState, MouseState};
 use crate::keymap::{char_usage, modifier_bit};
 use crate::protocol::*;
-use crate::record::Recorder;
 use crate::shot;
 use crate::usb::{DeviceEntry, Service, Shared};
 use crate::video::{self, CameraEntry, VideoLink, VideoSource};
@@ -140,8 +139,8 @@ pub struct App {
     pub config: Config,
     audio: Option<AudioLink>,
     next_audio_try: Option<Instant>,
-    recorder: Option<Recorder>,
-    last_recorded_seq: u64,
+    /// 上次看到的录制状态（用来捕捉"录制结束"做提示）
+    last_rec_state: String,
 
     // —— 界面 ——
     clipboard: String,
@@ -205,8 +204,7 @@ impl App {
             config,
             audio: None,
             next_audio_try: None,
-            recorder: None,
-            last_recorded_seq: 0,
+            last_rec_state: String::new(),
             clipboard: String::new(),
             rgb: [0x20, 0xC0, 0x80],
             show_log: false,
@@ -435,41 +433,22 @@ impl App {
 
     // ================= 录制 =================
 
+    pub fn record_info(&self) -> Option<crate::usb::RecordInfo> {
+        self.shared.record_info()
+    }
+
     pub fn record_elapsed_text(&self) -> String {
         let secs = self
-            .recorder
-            .as_ref()
-            .map(|r| r.elapsed().max(0.0) as u64)
+            .record_info()
+            .map(|r| r.elapsed.max(0.0) as u64)
             .unwrap_or(0);
         format!("{:02}:{:02}", secs / 60, secs % 60)
     }
 
     pub fn is_recording(&self) -> bool {
-        self.recorder.is_some()
-    }
-
-    /// 录制中每帧调用：把最新画面喂给编码器。
-    fn drive_recording(&mut self) {
-        let Some(rec) = self.recorder.as_mut() else {
-            return;
-        };
-        let Some(link) = &self.video else {
-            return;
-        };
-        if let Some(frame) = link.shared().take() {
-            if frame.seq == self.last_recorded_seq {
-                return;
-            }
-            self.last_recorded_seq = frame.seq;
-            if let Err(e) = rec.push(&frame) {
-                let msg = format!("{e:#}");
-                self.shared.log(format!("录制出错：{msg}"));
-                if let Some(rec) = self.recorder.take() {
-                    rec.abort();
-                }
-                self.toast("录制已中止，见日志", BAD);
-            }
-        }
+        self.record_info()
+            .map(|r| r.state == "recording" || r.state == "finalizing")
+            .unwrap_or(false)
     }
 
     pub fn toggle_recording(&mut self) {
@@ -481,83 +460,51 @@ impl App {
         }
     }
 
+    /// 录制由核心服务执行：GUI 只发命令。
+    /// 这样关掉窗口录像不断，网页/手机发起的录制也落在同一处。
     pub fn start_recording(&mut self) {
-        if self.is_recording() {
-            return;
-        }
-        let Some(link) = &self.video else {
-            self.toast("先开播再录", WARN);
+        let Some(service) = &self.service else {
+            self.toast("还没连上核心服务", WARN);
             return;
         };
-        let Some(frame) = link.shared().take() else {
-            self.toast("还没收到帧，稍等一下", WARN);
+        if !service.is_bus() {
+            self.toast("录制需要核心服务（当前是单机模式）", WARN);
             return;
-        };
-        let dir = self.config.record_dir.clone();
-        if let Some(free) = free_space_gb(&dir) {
-            if free < 2.0 {
-                self.shared.log(format!("磁盘剩余 {free:.1} GB，不够录"));
-                self.toast("磁盘剩余不足 2 GB，请先清理或换目录", BAD);
-                return;
-            }
         }
-        match Recorder::start(
-            &dir,
-            frame.width,
-            frame.height,
-            self.config.record_fps,
-            self.config.record_mbps,
-            self.config.record_audio,
-        ) {
-            Ok(mut rec) => {
-                let note = rec.audio_note().map(|s| s.to_string());
-                let _ = rec.push(&frame);
-                self.last_recorded_seq = frame.seq;
-                self.shared.log(format!(
-                    "开始录制：{}（{}x{}，{}fps，{}Mbps）",
-                    rec.path().display(),
-                    frame.width,
-                    frame.height,
-                    self.config.record_fps,
-                    self.config.record_mbps
-                ));
-                if let Some(note) = note {
-                    self.toast(note, WARN);
-                } else {
-                    self.toast("开始录制", BAD);
-                }
-                self.recorder = Some(rec);
-            }
-            Err(e) => {
-                self.shared.log(format!("录制启动失败：{e:#}"));
-                self.toast(format!("录制启动失败：{e}"), BAD);
-            }
+        if service.record("start") {
+            self.toast("开始录制", BAD);
+        } else {
+            self.toast("录制命令没发出去，检查核心服务", BAD);
         }
     }
 
     pub fn stop_recording(&mut self) {
-        let Some(rec) = self.recorder.take() else {
-            log::info!("停止录制：本来就没在录");
-            return;
-        };
-        log::info!("停止录制：开始收尾（{} 帧）", rec.frames());
-        let frames = rec.frames();
-        let dropped = rec.dropped();
-        match rec.finish() {
-            Ok(path) => {
-                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                self.shared.log(format!(
-                    "录制完成：{}（{:.1} MB，{frames} 帧，丢 {dropped} 帧）",
-                    path.display(),
-                    size as f64 / 1_048_576.0
-                ));
-                self.toast(format!("已保存 {}", short(&path.display().to_string(), 44)), ACCENT);
-            }
-            Err(e) => {
-                self.shared.log(format!("录制收尾失败：{e:#}"));
-                self.toast(format!("录制收尾失败：{e}"), BAD);
+        let Some(service) = &self.service else { return };
+        if !service.record("stop") {
+            log::info!("停止录制：命令没发出去");
+        }
+    }
+
+    /// 捕获"录制结束"这一刻：把保存路径告诉用户。
+    fn watch_record_state(&mut self) {
+        let Some(info) = self.record_info() else { return };
+        if self.last_rec_state == "recording" && info.state != "recording" {
+            match (&info.error, info.path.is_empty()) {
+                (Some(e), _) => self.toast(format!("录制失败：{e}"), BAD),
+                (None, false) => self.toast(
+                    format!("已保存 {}", short(&info.path, 40)),
+                    ACCENT,
+                ),
+                _ => {}
             }
         }
+        if let Some(e) = &info.error {
+            if info.state == "idle" && self.last_rec_state != "idle" && !e.is_empty() {
+                // 启动阶段失败（没画面/磁盘不足）也要说一声
+                self.toast(format!("录制未开始：{e}"), BAD);
+            }
+        }
+        self.last_rec_state = info.state;
     }
 
     pub fn audio_level(&self) -> Option<f32> {
@@ -649,7 +596,7 @@ impl App {
 
     pub fn tick(&mut self) {
         self.sync_texture();
-        self.drive_recording();
+        self.watch_record_state();
 
         // 设备列表由 USB 线程维护，这里只同步快照
         self.sync_devices();
@@ -1668,8 +1615,9 @@ impl App {
             ui.label(RichText::new("Cmd+Shift+R").size(11.0).color(DIM));
         });
         if self.is_recording() {
-            let frames = self.recorder.as_ref().map(|r| r.frames()).unwrap_or(0);
-            let dropped = self.recorder.as_ref().map(|r| r.dropped()).unwrap_or(0);
+            let info = self.record_info();
+            let frames = info.as_ref().map(|r| r.frames).unwrap_or(0);
+            let dropped = info.as_ref().map(|r| r.dropped).unwrap_or(0);
             ui.label(
                 RichText::new(format!("● REC  {frames} 帧  丢 {dropped}"))
                     .size(11.0)
@@ -2033,18 +1981,6 @@ impl App {
 }
 
 /// 目录所在卷的可用空间（GB）。拿不到就返回 None，不阻止录制。
-fn free_space_gb(dir: &std::path::Path) -> Option<f64> {
-    let out = std::process::Command::new("df")
-        .arg("-k")
-        .arg(dir)
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().nth(1)?;
-    let cols: Vec<&str> = line.split_whitespace().collect();
-    let avail_kb: f64 = cols.get(3)?.parse().ok()?;
-    Some(avail_kb / 1_048_576.0)
-}
 
 fn short(s: &str, max: usize) -> String {
     let chars: Vec<char> = s.chars().collect();

@@ -30,7 +30,8 @@ use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::protocol::{PACKET_LEN, StatusReport, SwitchReport};
-use crate::usb::{DeviceEntry, Shared, UsbService};
+use crate::record::Recorder;
+use crate::usb::{DeviceEntry, RecordInfo, Shared, UsbService};
 use crate::video::{self, Frame, VideoShared, VideoLink};
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -93,6 +94,73 @@ struct Hub {
     /// 网页监听归核心服务持有：桌面窗口关了，浏览器照样能进。
     web: Mutex<Option<crate::web::WebHandle>>,
     web_err: Mutex<Option<String>>,
+    /// 录制归核心服务持有：GUI 关了、网页发起的，都照样录。
+    rec_state: Arc<Mutex<RecState>>,
+    /// 最近一帧的尺寸（录制启动时要用）
+    last_size: Mutex<Option<(usize, usize)>>,
+    /// 录制命令入口（GUI / 网页拿的是这个句柄，不直接碰 Recorder）
+    rec_tx: Sender<RecMsg>,
+}
+
+/// 录制控制句柄：GUI / 网页只发命令，编码器在核心服务里。
+#[derive(Clone)]
+pub struct RecordCtl {
+    tx: Sender<RecMsg>,
+}
+
+impl RecordCtl {
+    pub fn start(&self) -> bool {
+        self.tx.send(RecMsg::Cmd(RecCmd::Start)).is_ok()
+    }
+
+    pub fn stop(&self) -> bool {
+        self.tx.send(RecMsg::Cmd(RecCmd::Stop)).is_ok()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RecCmd {
+    Start,
+    Stop,
+}
+
+/// 录制状态：**只放可跨线程的数据**，Recorder 本身归专用线程所有
+/// （AVAssetWriter 那堆 Objective-C 对象不是 Send）。
+struct RecState {
+    phase: RecPhase,
+    started: Option<Instant>,
+    path: Option<String>,
+    frames: u64,
+    dropped: u64,
+    audio: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecPhase {
+    Idle,
+    Recording,
+    Finalizing,
+}
+
+impl Default for RecState {
+    fn default() -> Self {
+        Self {
+            phase: RecPhase::Idle,
+            started: None,
+            path: None,
+            frames: 0,
+            dropped: 0,
+            audio: false,
+            error: None,
+        }
+    }
+}
+
+/// 发给录制线程的消息：命令与帧走同一条通道，顺序天然一致。
+enum RecMsg {
+    Cmd(RecCmd),
+    Frame(Arc<Frame>),
 }
 
 fn push_handle(h: &ClientHandle, msg: Arc<Vec<u8>>) {
@@ -154,6 +222,7 @@ fn snapshot(hub: &Hub) -> Value {
         "switch": sw.map(|s| json!({"power": s.power, "dir": s.direction_target, "enabled": s.enabled})),
         "video": {"format": format, "frames": frames, "fps": fps},
         "web": web_snapshot(hub),
+        "record": record_snapshot(hub),
         "uptime": hub.started.elapsed().as_secs(),
     })
 }
@@ -199,6 +268,7 @@ fn sync_web(hub: &Hub) {
         Arc::clone(&hub.shared),
         crate::web::WebDevice::Core(Arc::clone(&hub.service)),
         opts,
+        Some(hub.record_ctl()),
     ) {
         Ok(h) => {
             let url = h.url();
@@ -226,6 +296,245 @@ fn sync_web(hub: &Hub) {
                 *slot = Some(msg);
             }
         }
+    }
+}
+
+fn record_snapshot(hub: &Hub) -> Value {
+    let Ok(g) = hub.rec_state.lock() else {
+        return json!({"state": "idle", "elapsed": 0.0, "frames": 0, "dropped": 0, "path": "", "audio": false, "error": null});
+    };
+    let state = match g.phase {
+        RecPhase::Idle => "idle",
+        RecPhase::Recording => "recording",
+        RecPhase::Finalizing => "finalizing",
+    };
+    let elapsed = g
+        .started
+        .map(|t| t.elapsed().as_secs_f64())
+        .unwrap_or(0.0);
+    json!({
+        "state": state,
+        "elapsed": elapsed,
+        "frames": g.frames,
+        "dropped": g.dropped,
+        "path": g.path.clone().unwrap_or_default(),
+        "audio": g.audio,
+        "error": g.error.clone(),
+    })
+}
+
+/// 把一拍录制状态写回 Shared（GUI / 网页都从这里读）。
+fn publish_record(hub: &Hub) {
+    let v = record_snapshot(hub);
+    hub.shared.set_record_info(Some(RecordInfo {
+        state: v["state"].as_str().unwrap_or("idle").to_string(),
+        elapsed: v["elapsed"].as_f64().unwrap_or(0.0),
+        frames: v["frames"].as_u64().unwrap_or(0),
+        dropped: v["dropped"].as_u64().unwrap_or(0),
+        path: v["path"].as_str().unwrap_or("").to_string(),
+        audio: v["audio"].as_bool().unwrap_or(false),
+        error: v["error"].as_str().map(|s| s.to_string()),
+    }));
+}
+
+/// 让当前线程的 CFRunLoop 转一小会儿。
+///
+/// 为什么需要：AVAssetWriter 的落盘回调跑在**创建它的线程**的 runloop 上。
+/// GUI 里录制恰好发生在 winit 主线程（有 runloop），所以一直正常；
+/// 搬到核心服务的专用线程后没有 runloop，写盘回调永远不执行，
+/// 像素缓冲池（默认 6 个）拿完就卡死在 CVPixelBufferPoolCreatePixelBuffer。
+#[cfg(target_os = "macos")]
+fn spin_runloop(secs: f64) {
+    use std::ffi::c_void;
+    extern "C" {
+        fn CFRunLoopGetCurrent() -> *mut c_void;
+        fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after: bool) -> i32;
+        static kCFRunLoopDefaultMode: *const c_void;
+    }
+    unsafe {
+        let _ = CFRunLoopGetCurrent();
+        let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, secs, true);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn spin_runloop(_secs: f64) {}
+
+/// 录制线程：独占 Recorder，收命令也收帧。
+///
+/// 为什么单独一线程：AVAssetWriter/AVAssetWriterInput 不是 Send，
+/// 不能塞进 Arc<Hub> 跨线程共享；而 finish() 会阻塞上百毫秒，也不能放帧泵上。
+fn rec_thread(hub: Arc<Hub>, rx: crossbeam_channel::Receiver<RecMsg>) {
+    let mut rec: Option<Recorder> = None;
+    let mut last_seq = 0u64;
+    let mut err_logged = false;
+
+    for msg in rx {
+        // 每处理一条消息转一下 runloop，让写盘回调有机会跑
+        spin_runloop(0.001);
+        match msg {
+            RecMsg::Cmd(RecCmd::Start) => {
+                if rec.is_some() {
+                    hub.shared.log("已经在录制中（同一台设备只允许一个录制会话）");
+                    continue;
+                }
+                let size = hub.last_size.lock().ok().and_then(|g| *g);
+                let Some((width, height)) = size else {
+                    hub.shared.log("还没收到画面，录不了");
+                    if let Ok(mut g) = hub.rec_state.lock() {
+                        g.error = Some("还没收到画面".into());
+                    }
+                    publish_record(&hub);
+                    broadcast(&hub, json_msg(&snapshot(&hub)));
+                    continue;
+                };
+                let cfg = Config::load();
+                if let Some(free) = crate::config::free_space_gb(&cfg.record_dir) {
+                    if free < 0.2 {
+                        let msg = format!("磁盘剩余 {free:.2} GB，低于 200MB，拒绝开始录制");
+                        hub.shared.log(msg.clone());
+                        if let Ok(mut g) = hub.rec_state.lock() {
+                            g.error = Some(msg);
+                        }
+                        publish_record(&hub);
+                        broadcast(&hub, json_msg(&snapshot(&hub)));
+                        continue;
+                    }
+                    if free < 2.0 {
+                        hub.shared.log(format!("磁盘剩余 {free:.1} GB，建议清理"));
+                    }
+                }
+                match Recorder::start(
+                    &cfg.record_dir,
+                    width,
+                    height,
+                    cfg.record_fps,
+                    cfg.record_mbps,
+                    cfg.record_audio,
+                ) {
+                    Ok(r) => {
+                        let path = r.path().display().to_string();
+                        if let Some(note) = r.audio_note() {
+                            hub.shared.log(format!("音频：{note}"));
+                        }
+                        hub.shared.log(format!(
+                            "开始录制：{path}（{width}x{height}，{}fps，{}Mbps）",
+                            cfg.record_fps, cfg.record_mbps
+                        ));
+                        rec = Some(r);
+                        last_seq = 0;
+                        err_logged = false;
+                        if let Ok(mut g) = hub.rec_state.lock() {
+                            g.phase = RecPhase::Recording;
+                            g.started = Some(Instant::now());
+                            g.path = Some(path);
+                            g.frames = 0;
+                            g.dropped = 0;
+                            g.audio = cfg.record_audio;
+                            g.error = None;
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        hub.shared.log(format!("录制启动失败：{msg}"));
+                        if let Ok(mut g) = hub.rec_state.lock() {
+                            g.error = Some(msg);
+                        }
+                    }
+                }
+                publish_record(&hub);
+                broadcast(&hub, json_msg(&snapshot(&hub)));
+            }
+            RecMsg::Cmd(RecCmd::Stop) => {
+                let Some(r) = rec.take() else { continue };
+                let frames = r.frames();
+                let dropped = r.dropped();
+                let path_hint = r.path().display().to_string();
+                if let Ok(mut g) = hub.rec_state.lock() {
+                    g.phase = RecPhase::Finalizing;
+                    g.started = None;
+                }
+                publish_record(&hub);
+                match r.finish() {
+                    Ok(path) => {
+                        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        hub.shared.log(format!(
+                            "录制完成：{}（{:.1} MB，{frames} 帧，丢 {dropped} 帧）",
+                            path.display(),
+                            size as f64 / 1_048_576.0
+                        ));
+                        if let Ok(mut g) = hub.rec_state.lock() {
+                            g.phase = RecPhase::Idle;
+                            g.path = Some(path.display().to_string());
+                            g.error = None;
+                        }
+                        broadcast(
+                            &hub,
+                            json_msg(&json!({
+                                "ev": "record_done",
+                                "ok": true,
+                                "path": path.display().to_string(),
+                                "bytes": size,
+                                "frames": frames,
+                                "dropped": dropped,
+                            })),
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        hub.shared.log(format!("录制收尾失败（{path_hint}）：{msg}"));
+                        if let Ok(mut g) = hub.rec_state.lock() {
+                            g.phase = RecPhase::Idle;
+                            g.error = Some(msg.clone());
+                        }
+                        broadcast(
+                            &hub,
+                            json_msg(&json!({"ev": "record_done", "ok": false, "error": msg})),
+                        );
+                    }
+                }
+                publish_record(&hub);
+                broadcast(&hub, json_msg(&snapshot(&hub)));
+            }
+            RecMsg::Frame(frame) => {
+                let Some(r) = rec.as_mut() else { continue };
+                if frame.seq == last_seq {
+                    continue;
+                }
+                last_seq = frame.seq;
+                let res = r.push(&frame);
+                if !matches!(res, Ok(true)) && !err_logged {
+                    // 写入器一旦失败，后面每一帧都会被拒；只记一次真实原因。
+                    if let Some(d) = r.error_detail() {
+                        err_logged = true;
+                        log::error!("录制写入失败：{d}");
+                        hub.shared.log(format!("录制写入失败：{d}"));
+                    }
+                }
+                if let Ok(mut g) = hub.rec_state.lock() {
+                    g.frames = r.frames();
+                    g.dropped = r.dropped();
+                }
+                if let Err(e) = res {
+                    let msg = format!("{e:#}");
+                    hub.shared.log(format!("录制出错：{msg}，已中止"));
+                    if let Some(r) = rec.take() {
+                        r.abort();
+                    }
+                    if let Ok(mut g) = hub.rec_state.lock() {
+                        g.phase = RecPhase::Idle;
+                        g.started = None;
+                        g.error = Some(msg);
+                    }
+                    publish_record(&hub);
+                    broadcast(&hub, json_msg(&snapshot(&hub)));
+                }
+            }
+        }
+    }
+    // 通道关闭（核心服务退出）：把正在录的收尾掉
+    if let Some(r) = rec {
+        let _ = r.finish();
     }
 }
 
@@ -314,6 +623,11 @@ fn handle_client(stream: UnixStream, hub: Arc<Hub>) {
                         }
                     }
                 }
+            }
+            "record" => {
+                let action = v["action"].as_str().unwrap_or("stop");
+                let cmd = if action == "start" { RecCmd::Start } else { RecCmd::Stop };
+                let _ = hub.rec_tx.send(RecMsg::Cmd(cmd));
             }
             "web" => {
                 match v["action"].as_str().unwrap_or("restart") {
@@ -426,6 +740,7 @@ pub fn run_core() -> Result<()> {
     let video_link = start_camera(&cfg, Arc::new(|| {}));
     let video_shared = video_link.as_ref().map(|l| Arc::clone(&l.shared));
 
+    let (rec_tx, rec_rx) = bounded::<RecMsg>(6);
     let hub = Arc::new(Hub {
         service: Arc::clone(&service),
         shared: Arc::clone(&shared),
@@ -436,7 +751,19 @@ pub fn run_core() -> Result<()> {
         quit: std::sync::atomic::AtomicBool::new(false),
         web: Mutex::new(None),
         web_err: Mutex::new(None),
+        rec_state: Arc::new(Mutex::new(RecState::default())),
+        last_size: Mutex::new(None),
+        rec_tx: rec_tx.clone(),
     });
+
+    // 录制线程：独占 Recorder（不是 Send），finish() 也不会卡住帧泵
+    {
+        let hub = Arc::clone(&hub);
+        thread::Builder::new()
+            .name("kvm-rec".into())
+            .spawn(move || rec_thread(hub, rec_rx))
+            .ok();
+    }
 
     // 配置里开着浏览器访问就自动起（端口占用会写进状态，GUI 能看到原因）
     sync_web(&hub);
@@ -461,10 +788,33 @@ pub fn run_core() -> Result<()> {
                     let Some(frame) = shared_v.take() else {
                         continue;
                     };
-                    if frame.seq == last_seq || client_count(&hub) == 0 {
+                    if let Ok(mut g) = hub.last_size.lock() {
+                        *g = Some((frame.width, frame.height));
+                    }
+                    if frame.seq == last_seq {
                         continue;
                     }
                     last_seq = frame.seq;
+
+                    // 录制优先：有没有客户端在看都要喂帧。
+                    // 队列只有 6 格且用 try_send：录制跟不上时丢新帧，
+                    // 绝不让编码阻塞采集（否则整个画面都会卡）。
+                    let frame = Arc::new(frame);
+                    if hub
+                        .rec_tx
+                        .try_send(RecMsg::Frame(Arc::clone(&frame)))
+                        .is_err()
+                    {
+                        if let Ok(mut g) = hub.rec_state.lock() {
+                            if g.phase == RecPhase::Recording {
+                                g.dropped = g.dropped.saturating_add(1);
+                            }
+                        }
+                    }
+
+                    if client_count(&hub) == 0 {
+                        continue;
+                    }
 
                     let (mut raw_n, mut jpeg_n) = (0usize, 0usize);
                     if let Ok(list) = hub.clients.lock() {
@@ -558,6 +908,22 @@ pub fn run_core() -> Result<()> {
                 log::warn!("总线 accept 失败：{e}");
                 thread::sleep(Duration::from_millis(200));
             }
+        }
+    }
+    // 正在录制就先正常收尾，别留个坏文件
+    let recording = hub
+        .rec_state
+        .lock()
+        .map(|g| g.phase != RecPhase::Idle)
+        .unwrap_or(false);
+    if recording {
+        let _ = hub.rec_tx.send(RecMsg::Cmd(RecCmd::Stop));
+        // 给录制线程一点时间写完 moov
+        for _ in 0..40 {
+            if hub.rec_state.lock().map(|g| g.phase == RecPhase::Idle).unwrap_or(true) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
         }
     }
     // 网页监听随核心服务一起收掉，别留个孤儿在后台
@@ -719,6 +1085,11 @@ impl BusClient {
         let _ = self.request(json!({"cmd": "stop"}));
     }
 
+    /// 开始/停止录制（目标在核心服务里）。
+    pub fn record_action(&self, action: &str) -> bool {
+        self.request(json!({"cmd": "record", "action": action}))
+    }
+
     /// 让核心服务重启/停止网页监听。
     pub fn web_action(&self, action: &str) -> bool {
         self.request(json!({"cmd": "web", "action": action}))
@@ -762,6 +1133,20 @@ fn apply_status(shared: &Shared, v: &Value) {
             error: w["error"].as_str().map(|s| s.to_string()),
         };
         if let Ok(mut slot) = shared.web.lock() {
+            *slot = Some(info);
+        }
+    }
+    if let Some(r) = v["record"].as_object() {
+        let info = RecordInfo {
+            state: r["state"].as_str().unwrap_or("idle").to_string(),
+            elapsed: r["elapsed"].as_f64().unwrap_or(0.0),
+            frames: r["frames"].as_u64().unwrap_or(0),
+            dropped: r["dropped"].as_u64().unwrap_or(0),
+            path: r["path"].as_str().unwrap_or("").to_string(),
+            audio: r["audio"].as_bool().unwrap_or(false),
+            error: r["error"].as_str().map(|s| s.to_string()),
+        };
+        if let Ok(mut slot) = shared.record.lock() {
             *slot = Some(info);
         }
     }
@@ -862,6 +1247,7 @@ fn client_loop(mut r: UnixStream, shared: &Shared, video: &VideoShared, notify: 
                     height: h,
                     rgba,
                     seq,
+                    host: crate::record::host_now(),
                 });
                 (notify)();
             }
@@ -895,6 +1281,15 @@ pub fn spawn_core() -> Result<()> {
     Ok(())
 }
 
+
+/// 给网页端用的录制句柄（网页不是总线客户端，直接拿这个）。
+impl Hub {
+    fn record_ctl(&self) -> RecordCtl {
+        RecordCtl {
+            tx: self.rec_tx.clone(),
+        }
+    }
+}
 
 /// 让正在跑的核心服务退出（`--stop-core`）。
 pub fn stop_core() -> Result<()> {

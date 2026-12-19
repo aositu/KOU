@@ -115,6 +115,8 @@ impl WebDevice {
 struct AppState {
     shared: Arc<Shared>,
     service: WebDevice,
+    /// 录制句柄（核心服务内嵌时才有；独立 --web 进程没有）
+    record: Option<crate::bus::RecordCtl>,
     token: String,
     started: Instant,
     last_hit: Arc<Mutex<Option<Instant>>>,
@@ -123,7 +125,12 @@ struct AppState {
 /// 在本进程里起一个网页服务（核心服务用）。
 ///
 /// 同步返回：端口占用这类错误在启动阶段就能报出来，不会等到用户打开浏览器才发现。
-pub fn start(shared: Arc<Shared>, service: WebDevice, opts: WebOptions) -> Result<WebHandle> {
+pub fn start(
+    shared: Arc<Shared>,
+    service: WebDevice,
+    opts: WebOptions,
+    record: Option<crate::bus::RecordCtl>,
+) -> Result<WebHandle> {
     let addr: SocketAddr = format!("{}:{}", opts.host, opts.port)
         .parse()
         .with_context(|| format!("地址不合法：{}:{}", opts.host, opts.port))?;
@@ -139,6 +146,7 @@ pub fn start(shared: Arc<Shared>, service: WebDevice, opts: WebOptions) -> Resul
     let state = Arc::new(AppState {
         shared,
         service,
+        record,
         token: opts.token.clone(),
         started: Instant::now(),
         last_hit: Arc::clone(&last_hit),
@@ -203,6 +211,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/", get(index))
         .route("/api/status", get(api_status))
         .route("/api/devices", get(api_devices))
+        .route("/api/record", get(api_record))
         .with_state(state)
 }
 
@@ -233,6 +242,7 @@ async fn run_standalone(opts: WebOptions) -> Result<()> {
     let state = Arc::new(AppState {
         shared: Arc::clone(&shared),
         service: WebDevice::Client(Arc::clone(&service)),
+        record: None,
         token: opts.token.clone(),
         started: Instant::now(),
         last_hit: Arc::new(Mutex::new(None)),
@@ -350,6 +360,15 @@ async fn api_status(
             "direction_target": s.direction_target,
             "enabled": s.enabled,
         })),
+        "record": st.shared.record_info().map(|r| json!({
+            "state": r.state,
+            "elapsed": r.elapsed,
+            "frames": r.frames,
+            "dropped": r.dropped,
+            "path": r.path,
+            "audio": r.audio,
+            "error": r.error,
+        })),
         "last_error": st.shared.last_error(),
     });
     (
@@ -372,6 +391,35 @@ async fn api_devices(
     (
         [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
         json!({ "devices": list }).to_string(),
+    )
+        .into_response()
+}
+
+async fn api_record(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
+    if !authorized(&st, &q, &h) {
+        return deny();
+    }
+    let Some(ctl) = &st.record else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+            Body::from(r#"{"ok":false,"error":"这不是核心服务的网页入口，录制由核心服务负责"}"#),
+        )
+            .into_response();
+    };
+    let action = q.get("action").map(|s| s.as_str()).unwrap_or("");
+    let ok = match action {
+        "start" => ctl.start(),
+        "stop" => ctl.stop(),
+        _ => false,
+    };
+    (
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        json!({"ok": ok, "action": action}).to_string(),
     )
         .into_response()
 }

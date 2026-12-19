@@ -98,6 +98,9 @@ pub struct Frame {
     pub height: usize,
     pub rgba: Vec<u8>,
     pub seq: u64,
+    /// 采集时刻（host clock，秒）。录像的 PTS 必须用它，不能用"推送时刻"，
+    /// 否则帧在队列里积压时会出现重复/倒序时间戳，AVAssetWriter 直接报 -16364。
+    pub host: f64,
 }
 
 /// 采集线程与 UI 之间共享的状态。
@@ -256,6 +259,7 @@ fn capture_loop(
                         height: session.height,
                         rgba: buf,
                         seq,
+                        host: crate::record::host_now(),
                     });
                     if let Ok(mut slot) = shared.latest.lock() {
                         if slot.is_some() {

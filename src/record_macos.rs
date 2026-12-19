@@ -29,11 +29,16 @@ use objc2_core_video::{
     CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
     CVPixelBufferPoolCreatePixelBuffer, CVPixelBufferUnlockBaseAddress,
 };
-use objc2_foundation::{NSMutableDictionary, NSNumber, NSString, NSURL};
+use objc2_foundation::{NSError, NSMutableDictionary, NSNumber, NSString, NSURL};
 use objc2_quartz_core::CACurrentMediaTime;
 
 use crate::record_audio::{AudioCapture, AudioSink, AudioTap};
 use crate::video::Frame;
+
+/// 单调时钟（秒），与 CACurrentMediaTime 同一时钟源。
+pub fn host_now() -> f64 {
+    unsafe { CACurrentMediaTime() }
+}
 
 /// 时间刻度：600 能整除 24/25/30/60，覆盖常用帧率。
 const TIMESCALE: i32 = 600;
@@ -130,6 +135,8 @@ pub struct Recorder {
     session: Arc<SessionStart>,
     frames: u64,
     dropped: u64,
+    /// 上一帧写进文件的 PTS（秒），保证严格单调递增。
+    last_pts: f64,
     started_at: f64,
     audio_input: Option<Retained<AVAssetWriterInput>>,
     audio_tap: Option<AudioTap>,
@@ -331,6 +338,7 @@ impl Recorder {
                 session,
                 frames: 0,
                 dropped: 0,
+                last_pts: 0.0,
                 started_at: CACurrentMediaTime(),
                 audio_input,
                 audio_tap,
@@ -375,6 +383,35 @@ impl Recorder {
     }
 
     /// 追加一帧。返回 false 表示编码器暂时不吃（记为丢帧）。
+    /// 写入器出问题时的详细信息（domain / code / 底层错误），定位收尾失败用。
+    pub fn error_detail(&self) -> Option<String> {
+        unsafe {
+            let e = self.writer.error()?;
+            let mut s = format!(
+                "{}（domain={}，code={}，writer.status={:?}）",
+                e.localizedDescription(),
+                e.domain(),
+                e.code(),
+                self.writer.status()
+            );
+            let info = e.userInfo();
+            {
+                let key = NSString::from_str("NSUnderlyingError");
+                if let Some(under) = info.objectForKey(&key) {
+                    if let Ok(under) = under.downcast::<NSError>() {
+                        s.push_str(&format!(
+                            "；底层错误：{}（domain={}，code={}）",
+                            under.localizedDescription(),
+                            under.domain(),
+                            under.code()
+                        ));
+                    }
+                }
+            }
+            Some(s)
+        }
+    }
+
     pub fn push(&mut self, frame: &Frame) -> Result<bool> {
         if frame.width != self.width || frame.height != self.height {
             self.dropped += 1;
@@ -407,8 +444,20 @@ impl Recorder {
             );
             CVPixelBufferUnlockBaseAddress(&pb, CVPixelBufferLockFlags(0));
 
-            let now = CACurrentMediaTime();
-            let pts = cm_time(self.session.video_pts(now));
+            // PTS 必须取帧的采集时刻：帧可能在队列里排过队，
+            // 用推送时刻会出现重复/倒序时间戳（AVAssetWriter 报 -16364 直接中止）。
+            let now = if frame.host > 0.0 {
+                frame.host
+            } else {
+                CACurrentMediaTime()
+            };
+            let mut secs = self.session.video_pts(now);
+            // 兜底：时间戳必须严格递增，哪怕源帧时间撞了也要往前推一格。
+            if secs <= self.last_pts {
+                secs = self.last_pts + 1.0 / TIMESCALE as f64;
+            }
+            self.last_pts = secs;
+            let pts = cm_time(secs);
             let ok = self.adaptor.appendPixelBuffer_withPresentationTime(&pb, pts);
             if ok {
                 self.frames += 1;
@@ -420,18 +469,25 @@ impl Recorder {
     }
 
     unsafe fn new_pixel_buffer(&mut self) -> Result<Retained<CVPixelBuffer>> {
-        if self.pool.is_none() {
-            self.pool = self.adaptor.pixelBufferPool();
-        }
-        if let Some(pool) = &self.pool {
-            let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
-            let ret = CVPixelBufferPoolCreatePixelBuffer(
-                None,
-                pool,
-                std::ptr::NonNull::from(&mut out),
-            );
-            if ret == 0 && !out.is_null() {
-                return Ok(Retained::from_raw(out).expect("刚创建的缓冲非空"));
+        // 不用 adaptor 的像素缓冲池：池有固定容量（默认 6 个），
+        // 一旦写盘回调不及时（比如没有 runloop 的线程），池被拿空后
+        // CVPixelBufferPoolCreatePixelBuffer 会**永久阻塞**，整个录制线程卡死。
+        // 自己建 CVPixelBuffer 慢一点，但永远拿得到，不会卡。
+        let use_pool = std::env::var("KVM_RECORD_USE_POOL").is_ok();
+        if use_pool {
+            if self.pool.is_none() {
+                self.pool = self.adaptor.pixelBufferPool();
+            }
+            if let Some(pool) = &self.pool {
+                let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
+                let ret = CVPixelBufferPoolCreatePixelBuffer(
+                    None,
+                    pool,
+                    std::ptr::NonNull::from(&mut out),
+                );
+                if ret == 0 && !out.is_null() {
+                    return Ok(Retained::from_raw(out).expect("刚创建的缓冲非空"));
+                }
             }
         }
         let mut out: *mut CVPixelBuffer = std::ptr::null_mut();

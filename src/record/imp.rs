@@ -16,6 +16,14 @@ const UNSUPPORTED: &str =
     "当前平台还未实现录像（Windows 将接 MediaFoundation，Linux 将接 VAAPI/openh264）；\
      截图、采集、键鼠与网页推流不受影响";
 
+/// 单调时钟（秒）。非 macOS 先给个够用的实现，接 MediaFoundation / VAAPI 时再换真钟。
+pub fn host_now() -> f64 {
+    use std::sync::OnceLock;
+    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+    let origin = ORIGIN.get_or_init(std::time::Instant::now);
+    origin.elapsed().as_secs_f64()
+}
+
 /// 与 macOS 版保持同名的会话结构，供上层引用。
 #[derive(Debug)]
 pub struct SessionStart;

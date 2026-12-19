@@ -197,6 +197,20 @@ pub fn ensure_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
+/// 目录所在卷的剩余空间（GB）。拿不到返回 None。
+pub fn free_space_gb(dir: &Path) -> Option<f64> {
+    let out = std::process::Command::new("df")
+        .arg("-k")
+        .arg(dir)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    let avail_kb: f64 = cols.get(3)?.parse().ok()?;
+    Some(avail_kb / 1_048_576.0)
+}
+
 /// 弹系统目录选择器。取消返回 None。
 pub fn pick_dir(current: &Path, title: &str) -> Option<PathBuf> {
     rfd::FileDialog::new()

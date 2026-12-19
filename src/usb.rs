@@ -89,6 +89,33 @@ pub struct WebInfo {
     pub error: Option<String>,
 }
 
+/// 录制状态（核心服务写，其它端只读）。
+#[derive(Clone, Debug)]
+pub struct RecordInfo {
+    /// idle / recording / finalizing
+    pub state: String,
+    pub elapsed: f64,
+    pub frames: u64,
+    pub dropped: u64,
+    pub path: String,
+    pub audio: bool,
+    pub error: Option<String>,
+}
+
+impl Default for RecordInfo {
+    fn default() -> Self {
+        Self {
+            state: "idle".into(),
+            elapsed: 0.0,
+            frames: 0,
+            dropped: 0,
+            path: String::new(),
+            audio: false,
+            error: None,
+        }
+    }
+}
+
 pub struct Shared {
     pub connected: AtomicBool,
     pub status: Mutex<Option<StatusReport>>,
@@ -103,6 +130,8 @@ pub struct Shared {
     pub devices_version: AtomicU64,
     /// 网页服务状态（核心服务广播下来）。
     pub web: Mutex<Option<WebInfo>>,
+    /// 录制状态（核心服务广播下来）。
+    pub record: Mutex<Option<RecordInfo>>,
     notify: Notify,
 }
 
@@ -119,6 +148,7 @@ impl Shared {
             devices: Mutex::new(Vec::new()),
             devices_version: AtomicU64::new(0),
             web: Mutex::new(None),
+            record: Mutex::new(None),
             notify,
         }
     }
@@ -133,6 +163,18 @@ impl Shared {
             *slot = info;
         }
         self.version.fetch_add(1, Ordering::Relaxed);
+        (self.notify)();
+    }
+
+    /// 录制状态快照。
+    pub fn record_info(&self) -> Option<RecordInfo> {
+        self.record.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_record_info(&self, info: Option<RecordInfo>) {
+        if let Ok(mut slot) = self.record.lock() {
+            *slot = info;
+        }
         (self.notify)();
     }
 
@@ -808,6 +850,14 @@ impl Service {
         match self {
             Service::Local(_) => false,
             Service::Bus(b) => b.web_action("restart"),
+        }
+    }
+
+    /// 让核心服务开始/停止录制（`start` / `stop`）。
+    pub fn record(&self, action: &str) -> bool {
+        match self {
+            Service::Local(_) => false,
+            Service::Bus(b) => b.record_action(action),
         }
     }
 

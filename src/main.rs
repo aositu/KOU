@@ -185,6 +185,18 @@ fn print_help() {
 
 /// `--record-test <秒>`：录一段视频，验证 AVAssetWriter 通路。
 fn record_test(secs: u64) -> Result<()> {
+    // 对照实验：KVM_REC_TEST_THREAD=1 时在子线程里跑，
+    // 用来验证「录制是否只能在有 runloop 的线程上跑」。
+    if std::env::var("KVM_REC_TEST_THREAD").is_ok() {
+        let h = std::thread::Builder::new()
+            .name("rec-test".into())
+            .spawn(move || record_test_body(secs))?;
+        return h.join().unwrap_or_else(|_| Ok(()));
+    }
+    record_test_body(secs)
+}
+
+fn record_test_body(secs: u64) -> Result<()> {
     let cfg = config::Config::load();
     println!("== 录制自检（{secs} 秒）==");
     let cams = video::list_cameras()?;
