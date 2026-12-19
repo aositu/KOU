@@ -77,6 +77,8 @@ pub struct App {
     mouse: MouseState,
     pub kbd_enabled: bool,
     pub mouse_enabled: bool,
+    /// 单次按键保持时长（毫秒），从配置里来，侧栏可调。
+    pub key_hold_ms: u32,
     pub rel_mode: bool,
     rel_accum: (f32, f32),
     wheel_accum: i32,
@@ -136,6 +138,7 @@ impl App {
             mouse: MouseState::new(),
             kbd_enabled: true,
             mouse_enabled: true,
+            key_hold_ms: config.key_hold_ms,
             rel_mode: false,
             rel_accum: (0.0, 0.0),
             wheel_accum: 0,
@@ -819,18 +822,33 @@ impl App {
 
     // ================= 特殊键 / 剪贴板 =================
 
-    fn tap_key(&mut self, code: KeyCode) {
+    /// 按一下某个 HID 键：按下、按住 `hold_ms`、松开。
+    ///
+    /// 不能按下立刻松开——被控机是轮询读 HID 的（Windows 约 8–10ms 一轮），
+    /// 两次报文落在同一个轮询间隔里的话，按下那一帧会被直接盖掉，键就丢了。
+    /// 实测 5ms 全丢、40ms 全过，所以默认 40ms 并放进后台线程，避免卡住界面。
+    fn tap_hid_held(&mut self, hid: u8, modifiers: u8) {
         let Some(service) = &self.service else { return };
+        let tx = service.packet_tx();
+        let hold = self.key_hold_ms.clamp(5, 300) as u64;
+        std::thread::spawn(move || {
+            let _ = tx.send_timeout(
+                keyboard_packet(modifiers, &[hid]),
+                Duration::from_millis(200),
+            );
+            std::thread::sleep(Duration::from_millis(hold));
+            let _ = tx.send_timeout(keyboard_packet(0, &[]), Duration::from_millis(200));
+        });
+    }
+
+    fn tap_key(&mut self, code: KeyCode) {
         if let Some(hid) = crate::keymap::hid_usage(code) {
-            service.send_urgent(keyboard_packet(0, &[hid]));
-            service.send_urgent(keyboard_packet(0, &[]));
+            self.tap_hid_held(hid, 0);
         }
     }
 
     fn tap_hid(&mut self, hid: u8, modifiers: u8) {
-        let Some(service) = &self.service else { return };
-        service.send_urgent(keyboard_packet(modifiers, &[hid]));
-        service.send_urgent(keyboard_packet(0, &[]));
+        self.tap_hid_held(hid, modifiers);
     }
 
     fn toggle_modifier(&mut self, bit: u8) {
@@ -852,6 +870,7 @@ impl App {
         let text = self.clipboard.clone();
         let flag = Arc::clone(&self.pasting);
         let shared = Arc::clone(&self.shared);
+        let hold = self.key_hold_ms.clamp(5, 300) as u64;
         std::thread::spawn(move || {
             let mut sent = 0usize;
             let mut skipped = 0usize;
@@ -863,11 +882,11 @@ impl App {
                         {
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(8));
+                        std::thread::sleep(Duration::from_millis(hold));
                         if !tx.send_timeout(keyboard_packet(0, &[]), Duration::from_millis(200)) {
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(8));
+                        std::thread::sleep(Duration::from_millis(12));
                         sent += 1;
                     }
                     None => skipped += 1,
@@ -1100,6 +1119,38 @@ impl App {
             ui.checkbox(&mut self.kbd_enabled, "键盘透传");
             ui.checkbox(&mut self.mouse_enabled, "鼠标透传");
         });
+        // 键盘为什么没反应，得让人一眼看出来
+        if !self.kbd_enabled {
+            ui.colored_label(egui::Color32::from_rgb(0xE0, 0xA0, 0x40), "键盘透传已关闭");
+        } else if self.ui_wants_keyboard {
+            ui.colored_label(
+                egui::Color32::from_rgb(0xE0, 0xA0, 0x40),
+                "侧栏输入框正占用键盘，点一下画面再打字",
+            );
+        } else {
+            ui.colored_label(
+                egui::Color32::from_rgb(0x60, 0xC0, 0x80),
+                "键盘就绪（点一下画面确保焦点在这）",
+            );
+        }
+        ui.horizontal(|ui| {
+            ui.label("按键保持");
+            let mut hold = self.key_hold_ms as i32;
+            if ui
+                .add(
+                    egui::DragValue::new(&mut hold)
+                        .range(5..=300)
+                        .suffix(" ms")
+                        .speed(1.0),
+                )
+                .changed()
+            {
+                self.key_hold_ms = hold.clamp(5, 300) as u32;
+                self.config.key_hold_ms = self.key_hold_ms;
+                self.save_config();
+            }
+        });
+        ui.small("太短会被被控机的 HID 轮询漏掉（实测 5ms 全丢、40ms 稳定）");
 
         ui.add_space(6.0);
         ui.label(RichText::new("鼠标模式").strong().size(13.0));

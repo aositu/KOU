@@ -34,6 +34,8 @@ pub struct Config {
     pub camera: Option<String>,
     /// 上次是否是相对鼠标模式。
     pub mouse_rel: bool,
+    /// 单次按键的保持时长（毫秒）。太短会被被控机的 HID 轮询漏掉。
+    pub key_hold_ms: u32,
     /// 窗口外框位置与大小 [x, y, w, h]。
     pub window: Option<[i32; 4]>,
 }
@@ -60,6 +62,7 @@ impl Default for Config {
             auto_video: true,
             camera: None,
             mouse_rel: false,
+            key_hold_ms: 40,
             window: None,
         }
     }
@@ -94,6 +97,7 @@ impl Config {
         self.audio_offset_ms = self.audio_offset_ms.clamp(-300, 300);
         self.record_fps = if self.record_fps >= 50 { 60 } else { 30 };
         self.record_mbps = self.record_mbps.clamp(4, 40);
+        self.key_hold_ms = self.key_hold_ms.clamp(5, 300);
         if self.shot_dir.as_os_str().is_empty() {
             self.shot_dir = Self::default().shot_dir;
         }

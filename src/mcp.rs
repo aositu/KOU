@@ -22,8 +22,10 @@ use crate::shot;
 use crate::usb::{Shared, UsbService};
 use crate::video::{self, Frame, VideoLink};
 
-/// 一次按下的保持时间（毫秒）：太短有些 BIOS 抓不到。
-const KEY_HOLD_MS: u64 = 15;
+/// 一次按下的默认保持时间（毫秒）。被控机是轮询读 HID 的（Windows 约 8–10ms），
+/// 两次报文落在同一轮询周期里按下那一帧会被盖掉：实测 5ms 全丢、40ms 全过。
+/// 实际值读配置（侧栏可调）。
+const KEY_HOLD_MS: u64 = 40;
 /// 逐字打字时每个字符的间隔。
 const TYPE_GAP_MS: u64 = 12;
 /// 协议版本：跟主流客户端对齐，客户端要新的自己协商。
@@ -138,11 +140,20 @@ impl Server {
         ))
     }
 
+    fn hold_ms(&self) -> u64 {
+        let ms = self.config.key_hold_ms as u64;
+        if ms == 0 {
+            KEY_HOLD_MS
+        } else {
+            ms
+        }
+    }
+
     fn tap_combo(&self, combo: &str) -> Result<()> {
         self.require_connected()?;
         let (mods, keys) = parse_combo(combo)?;
         self.send(keyboard_packet(mods, &keys));
-        std::thread::sleep(Duration::from_millis(KEY_HOLD_MS));
+        std::thread::sleep(Duration::from_millis(self.hold_ms()));
         self.send(keyboard_packet(0, &[]));
         Ok(())
     }
@@ -160,7 +171,7 @@ impl Server {
             if self.send(keyboard_packet(mods, &[usage])) {
                 typed += 1;
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(self.hold_ms()));
             self.send(keyboard_packet(0, &[]));
             std::thread::sleep(Duration::from_millis(TYPE_GAP_MS));
         }
