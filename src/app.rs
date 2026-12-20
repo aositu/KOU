@@ -1411,9 +1411,19 @@ impl App {
                     // MCU 状态位
                     match st {
                         Some(st) => {
+                            // 固件上报的这些状态位在部分固件上实测不准（USB1/USB2 常驻为 0，
+                            // NUM/CAPS 也不跟被控机走），摆在顶栏只会误导，于是收进悬浮提示里。
+                            let raw = format!(
+                                "USB1 {} · USB2 {} · NUM {} · CAPS {} · SCRL {}",
+                                if st.usb1_ok() { "通" } else { "断" },
+                                if st.usb2_ok() { "通" } else { "断" },
+                                if st.num_lock() { "开" } else { "关" },
+                                if st.caps_lock() { "开" } else { "关" },
+                                if st.scroll_lock() { "开" } else { "关" },
+                            );
                             Self::status_badge(ui, "就绪", st.ready());
-                            Self::status_badge(ui, "USB1", st.usb1_ok());
-                            Self::status_badge(ui, "USB2", st.usb2_ok());
+                            ui.label(RichText::new("ⓘ").size(11.0).color(DIM))
+                                .on_hover_text(format!("固件上报的原始状态位（个别固件不准）\n{raw}"));
                             let sent = self.shared.packets_sent();
                             if sent > 0 {
                                 ui.label(
@@ -1422,16 +1432,6 @@ impl App {
                                         .color(DIM),
                                 );
                             }
-                            if st.kbd_active() {
-                                Self::status_badge(ui, "键盘活动", true);
-                            }
-                            if st.mouse_active() {
-                                Self::status_badge(ui, "鼠标活动", true);
-                            }
-                            ui.separator();
-                            Self::status_badge(ui, "NUM", st.num_lock());
-                            Self::status_badge(ui, "CAPS", st.caps_lock());
-                            Self::status_badge(ui, "SCRL", st.scroll_lock());
                         }
                         None => {
                             ui.label(RichText::new("状态未知").size(12.0).color(DIM));
@@ -1665,305 +1665,81 @@ impl App {
     fn side_contents(&mut self, ui: &mut egui::Ui, window: &Window) {
         let connected = self.connected() && self.shared.is_connected();
 
-        Self::section(ui, "输入");
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.kbd_enabled, "键盘透传");
-            ui.checkbox(&mut self.mouse_enabled, "鼠标透传");
-        });
-        // 键盘为什么没反应，得让人一眼看出来
-        if !self.kbd_enabled {
-            ui.colored_label(egui::Color32::from_rgb(0xE0, 0xA0, 0x40), "键盘透传已关闭");
-        } else if self.text_focus {
-            ui.colored_label(
-                egui::Color32::from_rgb(0xE0, 0xA0, 0x40),
-                "侧栏输入框正占用键盘，点一下画面再打字",
-            );
-        } else {
-            ui.colored_label(
-                egui::Color32::from_rgb(0x60, 0xC0, 0x80),
-                "键盘就绪（点一下画面确保焦点在这）",
-            );
+        Self::section(ui, "启动与画面");
+        ui.checkbox(&mut self.show_log, "显示调试日志");
+        ui.checkbox(&mut self.auto_connect, "自动连接 / 断线重连");
+        if ui
+            .checkbox(&mut self.config.auto_video, "启动后自动开播")
+            .changed()
+        {
+            self.save_config();
         }
-        ui.horizontal(|ui| {
-            ui.label("按键保持");
-            let mut hold = self.key_hold_ms as i32;
-            let resp = ui.add(
-                egui::DragValue::new(&mut hold)
-                    .range(5..=300)
-                    .suffix(" ms")
-                    .speed(1.0),
-            );
-            if resp.has_focus() {
-                self.text_focus = true;
-            }
-            if resp.changed() {
-                self.key_hold_ms = hold.clamp(5, 300) as u32;
-                self.config.key_hold_ms = self.key_hold_ms;
-                self.save_config();
-            }
-        });
-        ui.small("太短会被被控机的 HID 轮询漏掉（实测 5ms 全丢、40ms 稳定）");
+        ui.checkbox(&mut self.stretch, "视频拉伸铺满（不等比）");
 
-        ui.add_space(6.0);
-        Self::section(ui, "鼠标模式");
+        // 采集分辨率：采集卡最高 1920x1080（没有 4K）。被控机分辨率低时选 720p
+        // 能省一半带宽与解码开销；改完由持卡的一方重开采集。
         ui.horizontal(|ui| {
-            let mut abs = !self.rel_mode;
-            if ui.radio_value(&mut abs, true, "绝对").clicked() && self.rel_mode {
-                self.exit_relative();
-                let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
-                let _ = window.set_cursor_visible(true);
-            }
-            let mut rel = self.rel_mode;
-            if ui.radio_value(&mut rel, true, "相对（锁定指针）").clicked() {
-                self.enter_relative(window);
-            }
-        });
-        if self.rel_mode {
-            ui.label(
-                RichText::new("指针已锁定：按 Esc 退出相对模式")
-                    .size(11.0)
-                    .color(WARN),
-            );
-        } else {
-            ui.label(
-                RichText::new("绝对模式：光标必须在画面内才发送坐标")
-                    .size(11.0)
-                    .color(DIM),
-            );
-        }
-
-        Self::section(ui, "特殊键");
-        ui.label(
-            RichText::new("Ctrl/Alt/Shift/Cmd 是开关式，点一下按下，再点一下松开")
-                .size(11.0)
-                .color(DIM),
-        );
-        ui.horizontal_wrapped(|ui| {
-            for (label, bit) in [
-                ("Ctrl", MOD_LCTRL),
-                ("Alt", MOD_LALT),
-                ("Shift", MOD_LSHIFT),
-                ("Cmd", MOD_LGUI),
-            ] {
-                let on = self.held_mods & bit != 0;
-                if ui.selectable_label(on, label).clicked() {
-                    self.toggle_modifier(bit);
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            for i in 1..=12 {
-                let code = match i {
-                    1 => KeyCode::F1,
-                    2 => KeyCode::F2,
-                    3 => KeyCode::F3,
-                    4 => KeyCode::F4,
-                    5 => KeyCode::F5,
-                    6 => KeyCode::F6,
-                    7 => KeyCode::F7,
-                    8 => KeyCode::F8,
-                    9 => KeyCode::F9,
-                    10 => KeyCode::F10,
-                    11 => KeyCode::F11,
-                    _ => KeyCode::F12,
-                };
-                if ui.small_button(format!("F{i}")).clicked() {
-                    self.tap_key(code);
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            for (label, code) in [
-                ("Esc", KeyCode::Escape),
-                ("Tab", KeyCode::Tab),
-                ("Enter", KeyCode::Enter),
-                ("Del", KeyCode::Delete),
-                ("Home", KeyCode::Home),
-                ("End", KeyCode::End),
-                ("PgUp", KeyCode::PageUp),
-                ("PgDn", KeyCode::PageDown),
-                ("Ins", KeyCode::Insert),
-                ("PrtSc", KeyCode::PrintScreen),
-                ("Caps", KeyCode::CapsLock),
-                ("Win", KeyCode::SuperLeft),
-                ("Menu", KeyCode::ContextMenu),
-                ("←", KeyCode::ArrowLeft),
-                ("↑", KeyCode::ArrowUp),
-                ("↓", KeyCode::ArrowDown),
-                ("→", KeyCode::ArrowRight),
-            ] {
-                if ui.small_button(label).clicked() {
-                    if matches!(code, KeyCode::SuperLeft | KeyCode::CapsLock) {
-                        // Win / Caps 用连击不好使，直接当普通键点一次
-                        self.tap_hid(
-                            crate::keymap::hid_usage(code).unwrap_or(0),
-                            0,
-                        );
-                    } else {
-                        self.tap_key(code);
+            ui.label(RichText::new("采集分辨率").size(11.0).color(DIM));
+            let cur = self.config.cam_res.clone();
+            let text = cur.clone().unwrap_or_else(|| "自动（最高档）".into());
+            let mut pick: Option<Option<String>> = None;
+            egui::ComboBox::from_id_salt("cam-res")
+                .selected_text(RichText::new(text).size(11.5))
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(cur.is_none(), "自动（最高档）")
+                        .clicked()
+                    {
+                        pick = Some(None);
                     }
-                }
-            }
-        });
-        if ui.button("发送 Ctrl+Alt+Del").clicked() {
-            if let Some(service) = &self.service {
-                service.send_urgent(keyboard_packet(MOD_LCTRL | MOD_LALT, &[0x4C]));
-                service.send_urgent(keyboard_packet(0, &[]));
-            }
-        }
-
-        Self::section(ui, "剪贴板");
-        ui.label(
-            RichText::new("在被控机上逐字输入（仅 ASCII；中文请用被控机自带输入法）")
-                .size(11.0)
-                .color(DIM),
-        );
-        let edit = ui.add(
-            egui::TextEdit::multiline(&mut self.clipboard)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .hint_text("要发送的文字…"),
-        );
-        if edit.has_focus() {
-            self.text_focus = true;
-        }
-        let sending = self.pasting.load(Ordering::Relaxed);
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    !sending && connected && !self.clipboard.is_empty(),
-                    egui::Button::new(if sending { "发送中…" } else { "发送" }),
-                )
-                .clicked()
-            {
-                self.paste();
-            }
-            if ui.button("清空").clicked() {
-                self.clipboard.clear();
-            }
-        });
-
-        // 与主控机系统剪贴板互通的四个动作
-        let bridge_on = self
-            .shared
-            .web_info()
-            .map(|w| w.on)
-            .unwrap_or(false);
-        ui.add_space(2.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("读本机剪贴板")
-                .on_hover_text("把主控机系统剪贴板读进下面的输入框")
-                .clicked()
-            {
-                match Self::system_clipboard_read() {
-                    Some(t) if !t.is_empty() => {
-                        let n = t.chars().count();
-                        self.clipboard = t;
-                        self.toast(format!("已读入系统剪贴板（{n} 字）"), ACCENT);
+                    for opt in ["1920x1080", "1280x720", "1024x768", "800x600", "640x480"] {
+                        if ui
+                            .selectable_label(cur.as_deref() == Some(opt), opt)
+                            .clicked()
+                        {
+                            pick = Some(Some(opt.to_string()));
+                        }
                     }
-                    _ => self.toast("系统剪贴板是空的（或读不到）", WARN),
+                });
+            if let Some(p) = pick {
+                if self.config.cam_res != p {
+                    self.apply_cam_res(p);
                 }
-            }
-            if ui
-                .add_enabled(
-                    connected && !sending,
-                    egui::Button::new("发送本机剪贴板"),
-                )
-                .on_hover_text("读系统剪贴板并逐字打到被控机（走 HID，仅 ASCII 可靠）")
-                .clicked()
-            {
-                match Self::system_clipboard_read() {
-                    Some(t) if !t.is_empty() => {
-                        self.clipboard = t;
-                        self.paste();
-                    }
-                    _ => self.toast("系统剪贴板是空的（或读不到）", WARN),
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(bridge_on, egui::Button::new("取回被控机"))
-                .on_hover_text("被控机在 /clip 页面粘贴并上传后，这里一键写进本机剪贴板")
-                .clicked()
-            {
-                self.fetch_remote_clip();
-            }
-            if ui
-                .add_enabled(bridge_on, egui::Button::new("放进中转"))
-                .on_hover_text("把本机剪贴板放进中转槽，被控机在 /clip 页面取走")
-                .clicked()
-            {
-                self.push_clip_to_bridge();
-            }
-            if ui
-                .add_enabled(bridge_on, egui::Button::new("复制中转页"))
-                .on_hover_text("给被控机的浏览器打开（需要被控机能访问到这台机器）")
-                .clicked()
-            {
-                ui.ctx().copy_text(self.clip_page_url());
-                self.toast("中转页链接已复制", ACCENT);
             }
         });
         ui.label(
-            RichText::new("双向说明：主控 → 被控机走 HID 打字（无网也能用，仅 ASCII）；\
-             被控机 → 主控需要被控机浏览器打开中转页上传（KVM 卡没有数据回传通道）")
+            RichText::new("实际生效格式见下方统计；采集卡上限 1080p，选高于被控机分辨率没有收益")
                 .size(10.0)
                 .color(DIM),
         );
-
-        Self::section(ui, "USB 切换 / 供电");
-        ui.horizontal_wrapped(|ui| {
-            for (label, sub) in [
-                ("上位机", SWITCH_MASTER),
-                ("被控机", SWITCH_TARGET),
-                ("断开/断电", SWITCH_FLOAT),
-                ("查询", SWITCH_QUERY),
-            ] {
-                if ui
-                    .add_enabled(connected, egui::Button::new(label))
-                    .clicked()
-                {
-                    if let Some(service) = &self.service {
-                        service.send(switch_packet(sub));
-                        service.query_switch();
-                        self.shared.log(format!("USB 切换：{label}"));
-                    }
-                }
-            }
-        });
-        match self.shared.switch() {
-            Some(sw) => {
-                ui.label(
-                    RichText::new(format!(
-                        "供电 {} · 数据线 {} · 使能 {}",
-                        if sw.power { "接通" } else { "断电" },
-                        if sw.direction_target { "被控端" } else { "上位机" },
-                        if sw.enabled { "是" } else { "否" }
-                    ))
-                    .size(11.0)
-                    .color(DIM),
-                );
-            }
-            None => {
-                ui.label(RichText::new("切换状态未知").size(11.0).color(DIM));
-            }
+        if ui
+            .checkbox(&mut self.config.fs_pin_bar, "全屏时常显顶栏")
+            .on_hover_text(
+                "不勾选：全屏自动隐藏顶栏，鼠标移到屏幕顶部边缘浮出（⌘/Ctrl+Shift+T 切换）",
+            )
+            .changed()
+        {
+            self.save_config();
         }
 
-        Self::section(ui, "MCU 指示灯");
-        ui.horizontal(|ui| {
-            ui.color_edit_button_srgb(&mut self.rgb);
-            if ui
-                .add_enabled(connected, egui::Button::new("写入"))
-                .clicked()
-            {
-                if let Some(service) = &self.service {
-                    service.send(rgb_packet(self.rgb[0], self.rgb[1], self.rgb[2]));
-                    self.shared.log("已写入 WS2812B 颜色（固件处于自动模式时会被状态色覆盖）");
-                }
-            }
-        });
+        ui.add_space(2.0);
+        let stats = self
+            .video
+            .as_ref()
+            .map(|v| {
+                format!(
+                    "{} · {} fps · 已收 {} 帧",
+                    v.shared().format().unwrap_or_else(|| "—".into()),
+                    v.shared().fps.load(Ordering::Relaxed),
+                    v.shared().frames.load(Ordering::Relaxed)
+                )
+            })
+            .unwrap_or_else(|| "视频未启动".into());
+        ui.label(RichText::new(stats).size(11.0).color(DIM));
+        if let Some(err) = self.video.as_ref().and_then(|v| v.shared().error()) {
+            ui.label(RichText::new(short(&err, 120)).size(11.0).color(BAD));
+        }
 
         Self::section(ui, "截图与录制");
         ui.horizontal(|ui| {
@@ -2082,81 +1858,342 @@ impl App {
             self.config.audio_offset_ms = off.round() as i32;
         }
 
-        Self::section(ui, "启动与画面");
-        ui.checkbox(&mut self.show_log, "显示调试日志");
-        ui.checkbox(&mut self.auto_connect, "自动连接 / 断线重连");
-        if ui
-            .checkbox(&mut self.config.auto_video, "启动后自动开播")
-            .changed()
-        {
-            self.save_config();
+        Self::section(ui, "剪贴板");
+        ui.label(
+            RichText::new("在被控机上逐字输入（仅 ASCII；中文请用被控机自带输入法）")
+                .size(11.0)
+                .color(DIM),
+        );
+        let edit = ui.add(
+            egui::TextEdit::multiline(&mut self.clipboard)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .hint_text("要发送的文字…"),
+        );
+        if edit.has_focus() {
+            self.text_focus = true;
         }
-        ui.checkbox(&mut self.stretch, "视频拉伸铺满（不等比）");
-
-        // 采集分辨率：采集卡最高 1920x1080（没有 4K）。被控机分辨率低时选 720p
-        // 能省一半带宽与解码开销；改完由持卡的一方重开采集。
+        let sending = self.pasting.load(Ordering::Relaxed);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("采集分辨率").size(11.0).color(DIM));
-            let cur = self.config.cam_res.clone();
-            let text = cur.clone().unwrap_or_else(|| "自动（最高档）".into());
-            let mut pick: Option<Option<String>> = None;
-            egui::ComboBox::from_id_salt("cam-res")
-                .selected_text(RichText::new(text).size(11.5))
-                .width(150.0)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(cur.is_none(), "自动（最高档）")
-                        .clicked()
-                    {
-                        pick = Some(None);
+            if ui
+                .add_enabled(
+                    !sending && connected && !self.clipboard.is_empty(),
+                    egui::Button::new(if sending { "发送中…" } else { "发送" }),
+                )
+                .clicked()
+            {
+                self.paste();
+            }
+            if ui.button("清空").clicked() {
+                self.clipboard.clear();
+            }
+        });
+
+        // 与主控机系统剪贴板互通的四个动作
+        let bridge_on = self
+            .shared
+            .web_info()
+            .map(|w| w.on)
+            .unwrap_or(false);
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("读本机剪贴板")
+                .on_hover_text("把主控机系统剪贴板读进下面的输入框")
+                .clicked()
+            {
+                match Self::system_clipboard_read() {
+                    Some(t) if !t.is_empty() => {
+                        let n = t.chars().count();
+                        self.clipboard = t;
+                        self.toast(format!("已读入系统剪贴板（{n} 字）"), ACCENT);
                     }
-                    for opt in ["1920x1080", "1280x720", "1024x768", "800x600", "640x480"] {
-                        if ui
-                            .selectable_label(cur.as_deref() == Some(opt), opt)
-                            .clicked()
-                        {
-                            pick = Some(Some(opt.to_string()));
-                        }
+                    _ => self.toast("系统剪贴板是空的（或读不到）", WARN),
+                }
+            }
+            if ui
+                .add_enabled(
+                    connected && !sending,
+                    egui::Button::new("发送本机剪贴板"),
+                )
+                .on_hover_text("读系统剪贴板并逐字打到被控机（走 HID，仅 ASCII 可靠）")
+                .clicked()
+            {
+                match Self::system_clipboard_read() {
+                    Some(t) if !t.is_empty() => {
+                        self.clipboard = t;
+                        self.paste();
                     }
-                });
-            if let Some(p) = pick {
-                if self.config.cam_res != p {
-                    self.apply_cam_res(p);
+                    _ => self.toast("系统剪贴板是空的（或读不到）", WARN),
                 }
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(bridge_on, egui::Button::new("取回被控机"))
+                .on_hover_text("被控机在 /clip 页面粘贴并上传后，这里一键写进本机剪贴板")
+                .clicked()
+            {
+                self.fetch_remote_clip();
+            }
+            if ui
+                .add_enabled(bridge_on, egui::Button::new("放进中转"))
+                .on_hover_text("把本机剪贴板放进中转槽，被控机在 /clip 页面取走")
+                .clicked()
+            {
+                self.push_clip_to_bridge();
+            }
+            if ui
+                .add_enabled(bridge_on, egui::Button::new("复制中转页"))
+                .on_hover_text("给被控机的浏览器打开（需要被控机能访问到这台机器）")
+                .clicked()
+            {
+                ui.ctx().copy_text(self.clip_page_url());
+                self.toast("中转页链接已复制", ACCENT);
+            }
+        });
         ui.label(
-            RichText::new("实际生效格式见下方统计；采集卡上限 1080p，选高于被控机分辨率没有收益")
+            RichText::new("双向说明：主控 → 被控机走 HID 打字（无网也能用，仅 ASCII）；\
+             被控机 → 主控需要被控机浏览器打开中转页上传（KVM 卡没有数据回传通道）")
                 .size(10.0)
                 .color(DIM),
         );
+
+        Self::section(ui, "软键盘");
+        ui.label(RichText::new("修饰键").size(10.0).color(DIM));
+        ui.label(
+            RichText::new("Ctrl/Alt/Shift/Cmd 是开关式，点一下按下，再点一下松开")
+                .size(10.5)
+                .color(DIM),
+        );
+        egui::Grid::new("soft_mods")
+            .num_columns(4)
+            .spacing([6.0, 4.0])
+            .show(ui, |ui| {
+                for (label, bit) in [
+                    ("Ctrl", MOD_LCTRL),
+                    ("Alt", MOD_LALT),
+                    ("Shift", MOD_LSHIFT),
+                    ("Cmd", MOD_LGUI),
+                ] {
+                    let on = self.held_mods & bit != 0;
+                    let text = egui::RichText::new(label).size(11.5);
+                    if ui
+                        .add_sized([64.0, 26.0], egui::Button::new(text).selected(on))
+                        .clicked()
+                    {
+                        self.toggle_modifier(bit);
+                    }
+                }
+                ui.end_row();
+            });
+
+        ui.add_space(3.0);
+        ui.label(RichText::new("功能键").size(10.0).color(DIM));
+        egui::Grid::new("soft_fkeys")
+            .num_columns(6)
+            .spacing([6.0, 4.0])
+            .show(ui, |ui| {
+                for i in 1..=12usize {
+                    let code = match i {
+                        1 => KeyCode::F1,
+                        2 => KeyCode::F2,
+                        3 => KeyCode::F3,
+                        4 => KeyCode::F4,
+                        5 => KeyCode::F5,
+                        6 => KeyCode::F6,
+                        7 => KeyCode::F7,
+                        8 => KeyCode::F8,
+                        9 => KeyCode::F9,
+                        10 => KeyCode::F10,
+                        11 => KeyCode::F11,
+                        _ => KeyCode::F12,
+                    };
+                    if ui
+                        .add_sized([40.0, 24.0], egui::Button::new(format!("F{i}")))
+                        .clicked()
+                    {
+                        self.tap_key(code);
+                    }
+                    if i % 6 == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+
+        ui.add_space(3.0);
+        ui.label(RichText::new("编辑与导航").size(10.0).color(DIM));
+        egui::Grid::new("soft_edit")
+            .num_columns(4)
+            .spacing([6.0, 4.0])
+            .show(ui, |ui| {
+                let keys: [(&str, KeyCode); 16] = [
+                    ("Esc", KeyCode::Escape),
+                    ("Tab", KeyCode::Tab),
+                    ("Enter", KeyCode::Enter),
+                    ("Del", KeyCode::Delete),
+                    ("Home", KeyCode::Home),
+                    ("End", KeyCode::End),
+                    ("PgUp", KeyCode::PageUp),
+                    ("PgDn", KeyCode::PageDown),
+                    ("Ins", KeyCode::Insert),
+                    ("PrtSc", KeyCode::PrintScreen),
+                    ("Caps", KeyCode::CapsLock),
+                    ("Win", KeyCode::SuperLeft),
+                    ("←", KeyCode::ArrowLeft),
+                    ("↑", KeyCode::ArrowUp),
+                    ("↓", KeyCode::ArrowDown),
+                    ("→", KeyCode::ArrowRight),
+                ];
+                for (i, (label, code)) in keys.into_iter().enumerate() {
+                    if ui
+                        .add_sized([62.0, 24.0], egui::Button::new(label))
+                        .clicked()
+                    {
+                        if matches!(code, KeyCode::SuperLeft | KeyCode::CapsLock) {
+                            self.tap_hid(crate::keymap::hid_usage(code).unwrap_or(0), 0);
+                        } else {
+                            self.tap_key(code);
+                        }
+                    }
+                    if i % 4 == 3 {
+                        ui.end_row();
+                    }
+                }
+            });
+
+        ui.add_space(3.0);
         if ui
-            .checkbox(&mut self.config.fs_pin_bar, "全屏时常显顶栏")
-            .on_hover_text(
-                "不勾选：全屏自动隐藏顶栏，鼠标移到屏幕顶部边缘浮出（⌘/Ctrl+Shift+T 切换）",
-            )
-            .changed()
+            .add_sized([ui.available_width(), 26.0], egui::Button::new("Ctrl+Alt+Del（安全选项）"))
+            .clicked()
         {
-            self.save_config();
+            if let Some(service) = &self.service {
+                service.send_urgent(keyboard_packet(MOD_LCTRL | MOD_LALT, &[0x4C]));
+                service.send_urgent(keyboard_packet(0, &[]));
+            }
         }
 
-        ui.add_space(2.0);
-        let stats = self
-            .video
-            .as_ref()
-            .map(|v| {
-                format!(
-                    "{} · {} fps · 已收 {} 帧",
-                    v.shared().format().unwrap_or_else(|| "—".into()),
-                    v.shared().fps.load(Ordering::Relaxed),
-                    v.shared().frames.load(Ordering::Relaxed)
-                )
-            })
-            .unwrap_or_else(|| "视频未启动".into());
-        ui.label(RichText::new(stats).size(11.0).color(DIM));
-        if let Some(err) = self.video.as_ref().and_then(|v| v.shared().error()) {
-            ui.label(RichText::new(short(&err, 120)).size(11.0).color(BAD));
+        Self::section(ui, "鼠标模式");
+        ui.horizontal(|ui| {
+            let mut abs = !self.rel_mode;
+            if ui.radio_value(&mut abs, true, "绝对").clicked() && self.rel_mode {
+                self.exit_relative();
+                let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
+                let _ = window.set_cursor_visible(true);
+            }
+            let mut rel = self.rel_mode;
+            if ui.radio_value(&mut rel, true, "相对（锁定指针）").clicked() {
+                self.enter_relative(window);
+            }
+        });
+        if self.rel_mode {
+            ui.label(
+                RichText::new("指针已锁定：按 Esc 退出相对模式")
+                    .size(11.0)
+                    .color(WARN),
+            );
+        } else {
+            ui.label(
+                RichText::new("绝对模式：光标必须在画面内才发送坐标")
+                    .size(11.0)
+                    .color(DIM),
+            );
         }
+
+        Self::section(ui, "输入");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.kbd_enabled, "键盘透传");
+            ui.checkbox(&mut self.mouse_enabled, "鼠标透传");
+        });
+        // 键盘为什么没反应，得让人一眼看出来
+        if !self.kbd_enabled {
+            ui.colored_label(egui::Color32::from_rgb(0xE0, 0xA0, 0x40), "键盘透传已关闭");
+        } else if self.text_focus {
+            ui.colored_label(
+                egui::Color32::from_rgb(0xE0, 0xA0, 0x40),
+                "侧栏输入框正占用键盘，点一下画面再打字",
+            );
+        } else {
+            ui.colored_label(
+                egui::Color32::from_rgb(0x60, 0xC0, 0x80),
+                "键盘就绪（点一下画面确保焦点在这）",
+            );
+        }
+        ui.horizontal(|ui| {
+            ui.label("按键保持");
+            let mut hold = self.key_hold_ms as i32;
+            let resp = ui.add(
+                egui::DragValue::new(&mut hold)
+                    .range(5..=300)
+                    .suffix(" ms")
+                    .speed(1.0),
+            );
+            if resp.has_focus() {
+                self.text_focus = true;
+            }
+            if resp.changed() {
+                self.key_hold_ms = hold.clamp(5, 300) as u32;
+                self.config.key_hold_ms = self.key_hold_ms;
+                self.save_config();
+            }
+        });
+        ui.small("太短会被被控机的 HID 轮询漏掉（实测 5ms 全丢、40ms 稳定）");
+
+        ui.add_space(6.0);
+        Self::section(ui, "USB 切换 / 供电");
+        ui.horizontal_wrapped(|ui| {
+            for (label, sub) in [
+                ("上位机", SWITCH_MASTER),
+                ("被控机", SWITCH_TARGET),
+                ("断开/断电", SWITCH_FLOAT),
+                ("查询", SWITCH_QUERY),
+            ] {
+                if ui
+                    .add_enabled(connected, egui::Button::new(label))
+                    .clicked()
+                {
+                    if let Some(service) = &self.service {
+                        service.send(switch_packet(sub));
+                        service.query_switch();
+                        self.shared.log(format!("USB 切换：{label}"));
+                    }
+                }
+            }
+        });
+        match self.shared.switch() {
+            Some(sw) => {
+                ui.label(
+                    RichText::new(format!(
+                        "供电 {} · 数据线 {} · 使能 {}",
+                        if sw.power { "接通" } else { "断电" },
+                        if sw.direction_target { "被控端" } else { "上位机" },
+                        if sw.enabled { "是" } else { "否" }
+                    ))
+                    .size(11.0)
+                    .color(DIM),
+                );
+            }
+            None => {
+                ui.label(RichText::new("切换状态未知").size(11.0).color(DIM));
+            }
+        }
+        // 指示灯（WS2812B）：固件自动模式会按状态色覆盖手写值，只有固件切手动色时才留得住，
+        // 所以这里不再单独占一个区块，只留一行工具入口。
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("指示灯颜色").size(11.0).color(DIM)).on_hover_text(
+                "固件在自动模式下会按连接/切换状态覆盖颜色；手写值只在固件切到手动色时有效",
+            );
+            ui.color_edit_button_srgb(&mut self.rgb);
+            if ui
+                .add_enabled(connected, egui::Button::new("写入").small())
+                .clicked()
+            {
+                if let Some(service) = &self.service {
+                    service.send(rgb_packet(self.rgb[0], self.rgb[1], self.rgb[2]));
+                    self.shared.log("已写入 WS2812B 颜色（固件处于自动模式时会被状态色覆盖）");
+                }
+            }
+        });
 
         Self::section(ui, "远程访问（浏览器）");
         let bus = self.service.as_ref().map(|s| s.is_bus()).unwrap_or(false);
