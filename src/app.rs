@@ -338,6 +338,8 @@ pub struct App {
     fs_probing: Option<u64>,
     /// 已经处理过的探针结果 id（避免同一结果重复消费）
     fs_probe_seen: u64,
+    /// 正在等校验回包的任务 id（发送完成后再问一次被控机）
+    fs_verifying: Option<u64>,
     /// `--send <文件>` 启动时丢进待发清单的文件（命令行直发，也方便自动化测试）
     fs_autosend: Vec<std::path::PathBuf>,
     /// 两栏的搜索框（按名字过滤当前目录）
@@ -473,6 +475,7 @@ impl App {
             fs_queue: Vec::new(),
             fs_probing: None,
             fs_probe_seen: 0,
+            fs_verifying: None,
             fs_local_filter: String::new(),
             fs_remote_filter: String::new(),
             fs_autosend: std::env::args()
@@ -2578,9 +2581,16 @@ impl App {
                 j.done = m.done;
                 j.total = m.total.max(1);
                 j.state = m.state;
+                if m.state == JobState::Verifying {
+                    j.verify_at = Some(std::time::Instant::now());
+                }
                 if !m.err.is_empty() {
                     j.err = m.err;
                 }
+            }
+            if m.state == JobState::Verifying {
+                // 校验探针在飞：占住闸门，别让下一个文件插进来
+                self.fs_verifying = Some(m.id);
             }
         }
 
@@ -2728,6 +2738,36 @@ impl App {
         let mut cancel_job: Option<u64> = None;
         let mut clear_jobs = false;
         let mut save_file: Option<String> = None;
+
+        // —— 这一栏到底是谁家的目录：agent 不在画面那台机器上时必须说清楚 ——
+        match ag.and_then(|a| a.peers.first()) {
+            Some(p) => {
+                let loopback = p.addr.starts_with("127.0.0.1")
+                    || p.addr.starts_with("localhost")
+                    || p.addr == "::1";
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("文件通道：{} · {} · {}", p.name, p.os, p.addr))
+                            .size(9.5)
+                            .color(if loopback { pal().warn } else { pal().dim }),
+                    );
+                    if loopback {
+                        ui.label(
+                            RichText::new("回环地址＝主控本机，不是画面里的那台机器")
+                                .size(9.5)
+                                .color(pal().warn),
+                        );
+                    }
+                });
+            }
+            None => {
+                ui.label(
+                    RichText::new("文件通道：未连上 agent（被控机上要先跑 kou-agent）")
+                        .size(9.5)
+                        .color(pal().warn),
+                );
+            }
+        }
 
         ui.columns(2, |cols| {
             // —— 左：本机 ——
@@ -3023,13 +3063,15 @@ impl App {
                                     human_size(j.total),
                                     human_size(speed as u64)
                                 ),
-                                JobState::Done => format!("{}  完成（{}）", j.name, human_size(j.total)),
+                                JobState::Verifying => format!("{}  等待被控机确认…", j.name),
+                                JobState::Done => format!("{}  完成（已确认 {}）", j.name, human_size(j.total)),
                                 JobState::Cancelled => format!("{}  已取消", j.name),
                                 JobState::Failed => format!("{}  失败：{}", j.name, j.err),
                             };
                             let color = match j.state {
                                 JobState::Probing => pal().dim,
                                 JobState::Running => pal().text,
+                                JobState::Verifying => pal().accent,
                                 JobState::Done => pal().accent,
                                 _ => pal().warn,
                             };
@@ -3196,7 +3238,8 @@ impl App {
             }
         }
         if clear_jobs {
-            self.fs_jobs.retain(|j| j.state == JobState::Running);
+            self.fs_jobs
+                .retain(|j| matches!(j.state, JobState::Running | JobState::Verifying));
         }
         if let Some(name) = save_file {
             if let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() {
@@ -3255,6 +3298,69 @@ impl App {
 
     /// 推进队列：一次只处理一个文件——先问被控机续传点，再按偏移发剩余分片。
     fn fs_pump(&mut self, ag: Option<&crate::usb::AgentState>) {
+        // 发送后校验的回包（id 在独立空间，不会和发送前的探针混淆）
+        if let Some(jid) = self.fs_verifying {
+            let vid = jid ^ (1u64 << 62);
+            let hit = ag
+                .and_then(|a| a.probe.clone())
+                .filter(|pr| pr.id == vid && pr.id != self.fs_probe_seen);
+            if let Some(pr) = hit {
+                self.fs_probe_seen = pr.id;
+                self.fs_verifying = None;
+                let got = pr.got;
+                let complete = pr.complete;
+                let err = pr.err.clone();
+                let mut confirmed: Option<(String, u64)> = None;
+                if let Some(j) = self.fs_jobs.iter_mut().find(|j| j.id == jid) {
+                    if let Some(e) = err {
+                        j.state = JobState::Failed;
+                        j.err = e;
+                    } else if complete || got >= j.total {
+                        j.state = JobState::Done;
+                        j.done = j.total;
+                        confirmed = Some((j.name.clone(), j.total));
+                    } else {
+                        j.state = JobState::Failed;
+                        j.err = format!(
+                            "被控机只确认 {} / {}（可能没落盘）",
+                            human_size(got),
+                            human_size(j.total)
+                        );
+                    }
+                }
+                if let Some((n, sz)) = confirmed {
+                    self.toast(
+                        format!("{n} 已被控机确认落盘（{}）", human_size(sz)),
+                        pal().accent,
+                    );
+                    let p = self.fs_path.clone();
+                    self.fs_request_dir(&p);
+                }
+            }
+        }
+
+        // 校验探针超时：被控机不回就当没落盘，别让界面永远绿着骗人
+        let mut timed_out: Option<u64> = None;
+        for j in self.fs_jobs.iter_mut() {
+            if j.state == JobState::Verifying {
+                if let Some(t) = j.verify_at {
+                    if t.elapsed().as_secs() >= 20 {
+                        j.state = JobState::Failed;
+                        j.err = "被控机未确认（20 秒无回包）".into();
+                        timed_out = Some(j.id);
+                    }
+                }
+            }
+        }
+        if let Some(id) = timed_out {
+            if self.fs_probing == Some(id) {
+                self.fs_probing = None;
+            }
+            if self.fs_verifying == Some(id) {
+                self.fs_verifying = None;
+            }
+        }
+
         // 探针回来了？
         if let Some(pr) = ag.and_then(|a| a.probe.clone()) {
             let waiting = self.fs_probing;
@@ -3269,11 +3375,32 @@ impl App {
                     let err = pr.err.clone();
                     let complete = pr.complete;
                     let got = pr.got;
+                    let verifying = self
+                        .fs_jobs
+                        .iter()
+                        .find(|j| j.id == id)
+                        .map(|j| j.state == JobState::Verifying)
+                        .unwrap_or(false);
                     let mut skip_name: Option<String> = None;
+                    let mut confirmed: Option<(String, u64)> = None;
                     if let Some(j) = self.fs_jobs.iter_mut().find(|j| j.id == id) {
                         if let Some(e) = err {
                             j.state = JobState::Failed;
                             j.err = e;
+                        } else if verifying {
+                            // 发送后校验：只有被控机真的收到了全部字节才算完成
+                            if complete || got >= j.total {
+                                j.state = JobState::Done;
+                                j.done = j.total;
+                                confirmed = Some((j.name.clone(), j.total));
+                            } else {
+                                j.state = JobState::Failed;
+                                j.err = format!(
+                                    "被控机只确认 {} / {}（可能没落盘）",
+                                    human_size(got),
+                                    human_size(j.total)
+                                );
+                            }
                         } else if complete {
                             // 被控机上已经是同一个完整文件，直接算完成
                             j.state = JobState::Done;
@@ -3285,7 +3412,16 @@ impl App {
                         }
                     }
                     if let Some(n) = skip_name {
-                        self.toast(format!("{n} 已存在且大小一致，跳过"), pal().accent);
+                        self.toast(format!("{n} 已存在且大小一致，跳过（未重传）"), pal().accent);
+                    }
+                    if let Some((n, sz)) = confirmed {
+                        self.toast(
+                            format!("{n} 已被控机确认落盘（{}）", human_size(sz)),
+                            pal().accent,
+                        );
+                        // 传完立刻刷一次被控机目录，别让人以为没传过去
+                        let p = self.fs_path.clone();
+                        self.fs_request_dir(&p);
                     }
                     // 需要接着发的那一档
                     if let Some(j) = self.fs_jobs.iter().find(|j| j.id == id).cloned() {
@@ -3308,7 +3444,7 @@ impl App {
             let alive = self
                 .fs_jobs
                 .iter()
-                .any(|j| j.id == id && j.state == JobState::Probing);
+                .any(|j| j.id == id && matches!(j.state, JobState::Probing | JobState::Verifying));
             if !alive {
                 self.fs_probing = None;
             }
@@ -3318,7 +3454,8 @@ impl App {
         let busy = self
             .fs_jobs
             .iter()
-            .any(|j| matches!(j.state, JobState::Probing | JobState::Running));
+            .any(|j| matches!(j.state, JobState::Probing | JobState::Running | JobState::Verifying))
+            || self.fs_verifying.is_some();
         if self.fs_probing.is_none() && !busy && !self.fs_queue.is_empty() {
             let (path, target) = self.fs_queue.remove(0);
             let name = std::path::Path::new(&path)
@@ -3342,6 +3479,7 @@ impl App {
                     err: String::new(),
                     started: std::time::Instant::now(),
                     cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    verify_at: None,
                 },
             );
             self.fs_probing = Some(id);
@@ -3434,7 +3572,14 @@ impl App {
                 let _ = tx.send(JobMsg { id, done: sent, total, state: JobState::Running, err: String::new() });
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            let _ = tx.send(JobMsg { id, done: total, total, state: JobState::Done, err: String::new() });
+            // 片发完不等于落地：先请被控机报一下真实已收字节数
+            let _ = tx.send(JobMsg { id, done: total, total, state: JobState::Verifying, err: String::new() });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let vid = id ^ (1u64 << 62);
+            bus.agent_more(serde_json::json!({
+                "cmd": "agent", "action": "raw",
+                "sub": { "cmd": "file_probe", "id": vid, "name": target, "size": total }
+            }));
         });
     }
 
@@ -5232,6 +5377,8 @@ pub enum JobState {
     /// 正在问被控机"这个文件已经收到多少"（决定从哪续传）
     Probing,
     Running,
+    /// 分片已发完，正在问被控机确认到底落盘多少字节
+    Verifying,
     Done,
     Cancelled,
     Failed,
@@ -5254,6 +5401,8 @@ pub struct FsJob {
     pub err: String,
     pub started: std::time::Instant,
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 进入 Verifying 的时刻（用于超时判定）
+    pub verify_at: Option<std::time::Instant>,
 }
 
 /// 后台发送线程每发一块就回一条这个。
