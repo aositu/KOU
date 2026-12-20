@@ -248,6 +248,9 @@ fn agent_snapshot(hub: &Hub) -> Value {
         "shell": hub.agent.shell_lines(),
         "ime": hub.agent.ime_lines(),
         "file": hub.agent.peek_file(),
+        "rx": hub.agent.file_rx_progress().map(|(name, got, total)| json!({
+            "name": name, "got": got, "total": total
+        })),
         "ls": hub.agent.dir_listing().map(|d| json!({
             "path": d.path,
             "parent": d.parent,
@@ -741,6 +744,37 @@ fn handle_client(stream: UnixStream, hub: Arc<Hub>) {
                         let name = v["name"].as_str().unwrap_or("");
                         let n = hub.agent.request_file(name);
                         json!({"ok": n > 0, "peers": n})
+                    }
+                    "raw" => {
+                        // GUI 自己分片（自己掌控 id/seq/进度）时走这里。
+                        // sub 是给被控机的完整报文（自带 cmd），必须原样透传；
+                        // 只有没写 sub、直接把字段铺在外层时才需要剥掉总线自己的 cmd/action。
+                        let m = match v.get("sub") {
+                            Some(sub) => sub.clone(),
+                            None => {
+                                let mut m = v.clone();
+                                if let Some(o) = m.as_object_mut() {
+                                    o.remove("cmd");
+                                    o.remove("action");
+                                }
+                                m
+                            }
+                        };
+                        let n = hub.agent.send_value(m);
+                        json!({"ok": n > 0, "peers": n})
+                    }
+                    "rm" => {
+                        let path = v["path"].as_str().unwrap_or("");
+                        let id = hub.agent.send_value(json!({"cmd": "rm", "id": 0, "path": path}));
+                        json!({"ok": id > 0})
+                    }
+                    "rename" => {
+                        let path = v["path"].as_str().unwrap_or("");
+                        let new_name = v["new_name"].as_str().unwrap_or("");
+                        let n = hub.agent.send_value(json!({
+                            "cmd": "rename", "id": 0, "path": path, "new_name": new_name
+                        }));
+                        json!({"ok": n > 0})
                     }
                     "ls" => {
                         let path = v["path"].as_str().unwrap_or("");
@@ -1433,6 +1467,13 @@ fn apply_status(shared: &Shared, v: &Value) {
                 (
                     f["name"].as_str().unwrap_or("?").to_string(),
                     f["bytes"].as_u64().unwrap_or(0),
+                )
+            }),
+            rx: a["rx"].as_object().map(|r| {
+                (
+                    r["name"].as_str().unwrap_or("?").to_string(),
+                    r["got"].as_u64().unwrap_or(0),
+                    r["total"].as_u64().unwrap_or(0),
                 )
             }),
             ls: a["ls"].as_object().map(|d| crate::agent::DirListing {

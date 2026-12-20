@@ -123,6 +123,8 @@ pub struct AgentHub {
     ime: Mutex<Vec<String>>,
     /// 最近一次「列目录」结果（被控机回包）。
     ls: Mutex<Option<DirListing>>,
+    /// 正在接收的文件进度：(名字, 已完成片数, 总片数)。
+    rx_progress: Mutex<Option<(String, u64, u64)>>,
 }
 
 impl AgentHub {
@@ -146,6 +148,7 @@ impl AgentHub {
             next_id: AtomicU64::new(1),
             ime: Mutex::new(Vec::new()),
             ls: Mutex::new(None),
+            rx_progress: Mutex::new(None),
         })
     }
 
@@ -358,6 +361,11 @@ impl AgentHub {
                             base64::engine::general_purpose::STANDARD.decode(d).ok()
                         })
                         .unwrap_or_default();
+                    let seq = msg.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let total = msg.get("total").and_then(|v| v.as_u64()).unwrap_or(1).max(1);
+                    if let Ok(mut g) = self.rx_progress.lock() {
+                        *g = Some((name.clone(), seq + 1, total));
+                    }
                     let mut done_payload = None;
                     if let Ok(mut g) = self.file_rx.lock() {
                         let slot = g.entry(id).or_insert_with(|| (name.clone(), Vec::new()));
@@ -367,6 +375,9 @@ impl AgentHub {
                         }
                     }
                     if let Some(p) = done_payload {
+                        if let Ok(mut g) = self.rx_progress.lock() {
+                            *g = None;
+                        }
                         log::info!("收到被控机文件 {}（{} 字节）", p.0, p.1.len());
                         if let Ok(mut g) = self.last_file.lock() {
                             *g = Some(p);
@@ -637,6 +648,11 @@ impl AgentHub {
         self.send_all(json!({"cmd": "file_get", "id": id, "name": name}).to_string())
     }
 
+    /// 原样透传一条命令给被控机（GUI 自己分片发送时要自己掌控 id/seq/进度）。
+    pub fn send_value(&self, v: Value) -> usize {
+        self.send_all(v.to_string())
+    }
+
     /// 让被控机列一个目录。`path` 留空 → 被控机用户主目录（agent 自己兜底）。
     pub fn list_dir(&self, path: &str) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -651,6 +667,11 @@ impl AgentHub {
             json!({"cmd": "mkdir", "id": id, "path": parent, "name": name}).to_string(),
         );
         id
+    }
+
+    /// UI 读接收进度：(名字, 已完成片数, 总片数)。
+    pub fn file_rx_progress(&self) -> Option<(String, u64, u64)> {
+        self.rx_progress.lock().ok().and_then(|g| g.clone())
     }
 
     /// UI 读最近一次列目录结果。

@@ -157,6 +157,8 @@ pub struct AgentState {
     pub file: Option<(String, u64)>,
     /// 被控机当前目录列表（文件浏览器用）。
     pub ls: Option<crate::agent::DirListing>,
+    /// 正在接收的文件进度：(名字, 已完成片数, 总片数)。
+    pub rx: Option<(String, u64, u64)>,
 }
 
 pub struct Shared {

@@ -357,6 +357,40 @@ fn run_once(
                 }
                 send(&writer, json!({"ev":"mkdir","id":id,"ok":ok,"path":target}));
             }
+            Some("rm") => {
+                // 删除：文件直接删；目录只删空的，避免一条命令误删整棵树
+                let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if !allow_fs || path.trim().is_empty() {
+                    send(&writer, json!({"ev":"rm","id":id,"ok":false,"err":"没有权限或路径为空"}));
+                    continue;
+                }
+                let p = std::path::Path::new(&path);
+                let res = if p.is_dir() {
+                    std::fs::remove_dir(p).map_err(|e| format!("{e}（目录非空时请先清空）"))
+                } else {
+                    std::fs::remove_file(p).map_err(|e| e.to_string())
+                };
+                match &res {
+                    Ok(()) => send(&writer, json!({"ev":"rm","id":id,"ok":true,"path":path})),
+                    Err(e) => send(&writer, json!({"ev":"rm","id":id,"ok":false,"err":e,"path":path})),
+                }
+            }
+            Some("rename") => {
+                let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let new_name = msg.get("new_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if !allow_fs || path.trim().is_empty() || new_name.trim().is_empty() {
+                    send(&writer, json!({"ev":"rename","id":id,"ok":false,"err":"参数不全"}));
+                    continue;
+                }
+                let src = std::path::Path::new(&path);
+                let dst = src.with_file_name(&new_name);
+                match std::fs::rename(src, &dst) {
+                    Ok(()) => send(&writer, json!({"ev":"rename","id":id,"ok":true,"path":dst.to_string_lossy()})),
+                    Err(e) => send(&writer, json!({"ev":"rename","id":id,"ok":false,"err":e.to_string()})),
+                }
+            }
             Some("file_get") => {
                 let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
                 let name = msg

@@ -317,6 +317,21 @@ pub struct App {
     fs_asked: bool,
     /// 新建文件夹输入框
     fs_newdir: String,
+    /// 本机浏览器：当前目录 / 内容 / 选中
+    fs_local_path: String,
+    fs_local_entries: Vec<(String, bool, u64)>,
+    fs_local_sel: Option<String>,
+    /// 待发清单（多选 / 整目录 / 拖拽进来的）
+    fs_pending: Vec<std::path::PathBuf>,
+    /// 传输任务（发出去的文件）
+    fs_jobs: Vec<FsJob>,
+    fs_job_tx: std::sync::mpsc::Sender<JobMsg>,
+    fs_job_rx: std::sync::mpsc::Receiver<JobMsg>,
+    fs_job_seq: u64,
+    /// 远端同名覆盖确认：(冲突文件名, 待发文件)
+    fs_confirm: Option<(Vec<String>, Vec<std::path::PathBuf>)>,
+    /// 正在改名的远端条目：(原名, 输入框)
+    fs_rename: Option<(String, String)>,
     rgb: [u8; 3],
     show_log: bool,
     fullscreen: bool,
@@ -365,6 +380,7 @@ impl App {
     pub fn new(ctx: egui::Context, shared: Arc<Shared>, notify: Notify) -> Self {
         // `kou --files`：启动就打开文件传输面板（调试/常用入口都方便）
         let start_files = std::env::args().any(|a| a == "--files");
+        let (fs_job_tx, fs_job_rx) = std::sync::mpsc::channel::<JobMsg>();
         // USB 服务线程必须在 UI 线程之外常驻（见 usb.rs 里 UsbService 的说明）
         let config = Config::load();
         let service = match Service::open(Arc::clone(&shared), Arc::clone(&notify)) {
@@ -430,6 +446,16 @@ impl App {
             fs_local: Vec::new(),
             fs_asked: false,
             fs_newdir: String::new(),
+            fs_local_path: String::new(),
+            fs_local_entries: Vec::new(),
+            fs_local_sel: None,
+            fs_pending: Vec::new(),
+            fs_jobs: Vec::new(),
+            fs_job_tx: fs_job_tx.clone(),
+            fs_job_rx,
+            fs_job_seq: 1,
+            fs_confirm: None,
+            fs_rename: None,
             rgb: [0x20, 0xC0, 0x80],
             show_log: false,
             fullscreen: false,
@@ -2505,336 +2531,717 @@ impl App {
         }
 
         if self.show_files {
-            // 第一次打开这个面板时先向被控机要一次目录，省得界面空着等用户点"刷新"。
-            // 要等 agent 真的连上（ready）再发，否则启动早期这一发会石沉大海，
-            // fs_asked 一置位就再也不会自动补一次。
-            if !self.fs_asked && ready {
-                self.fs_asked = true;
-                let p = self.fs_path.clone();
-                self.fs_request_dir(&p);
-            }
-            // 被控机回的最新目录一到就换到界面上（按请求 id 判断，避免旧回包倒灌）
-            if let Some(ls) = ag.as_ref().and_then(|a| a.ls.clone()) {
-                if ls.id != self.fs_loaded_id {
-                    self.fs_loaded_id = ls.id;
-                    self.fs_path = ls.path.clone();
-                    self.fs_path_edit = ls.path.clone();
-                    self.fs_err = ls.err.clone();
-                    self.fs_list = Some(ls);
-                    self.fs_sel = None;
-                }
-            }
             let mut open = true;
             egui::Window::new("文件传输")
                 .open(&mut open)
                 .resizable(true)
-                .default_pos([60.0, 360.0])
-                .default_size([620.0, 460.0])
+                .default_pos([40.0, 300.0])
+                .default_size([780.0, 600.0])
                 .show(ctx, |ui| {
-                    // ── 被控机：像资源管理器一样点进去，不用手打绝对路径 ──
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("被控机")
-                                .size(11.0)
-                                .color(pal().text)
-                                .strong(),
-                        );
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.fs_path_edit)
-                                .hint_text(r"留空 → 用户目录；也可粘 C:\Users\me")
-                                .desired_width(280.0),
-                        );
-                        if resp.has_focus() {
-                            self.text_focus = true;
-                        }
-                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let mut go: Option<String> = None;
-                        if enter {
-                            go = Some(self.fs_path_edit.clone());
-                        }
-                        if ui.button("转到").clicked() {
-                            go = Some(self.fs_path_edit.clone());
-                        }
-                        let parent = self.fs_list.as_ref().and_then(|l| l.parent.clone());
-                        if ui
-                            .add_enabled(parent.is_some(), egui::Button::new("上一级"))
-                            .clicked()
-                        {
-                            if let Some(p) = parent {
-                                go = Some(p);
-                            }
-                        }
-                        if ui.button("刷新").clicked() {
-                            go = Some(self.fs_path.clone());
-                        }
-                        if let Some(p) = go {
-                            self.fs_request_dir(&p);
-                        }
-                    });
-
-                    // 在被控机当前目录下新建文件夹
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.fs_newdir)
-                                .hint_text("新文件夹名")
-                                .desired_width(140.0),
-                        );
-                        let name = self.fs_newdir.trim().to_string();
-                        if ui
-                            .add_enabled(ready && !name.is_empty(), egui::Button::new("新建文件夹"))
-                            .clicked()
-                        {
-                            let parent = self.fs_path.clone();
-                            if let Some(service) = &self.service {
-                                service.agent_more(serde_json::json!({
-                                    "cmd": "agent", "action": "mkdir",
-                                    "path": parent, "name": name
-                                }));
-                            }
-                            self.fs_newdir.clear();
-                            self.fs_request_dir(&parent);
-                        }
-                    });
-
-                    // 目录内容
-                    let entries = self.fs_list.as_ref().map(|l| l.entries.clone()).unwrap_or_default();
-                    let mut sel = self.fs_sel.clone();
-                    let mut enter_dir: Option<String> = None;
-                    let mut take_back: Option<String> = None;
-                    ui.push_id("kou-fs-list", |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(210.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if let Some(e) = &self.fs_err {
-                                    ui.label(RichText::new(e).size(10.5).color(pal().warn));
-                                }
-                                if entries.is_empty() && self.fs_err.is_none() {
-                                    ui.label(
-                                        RichText::new("这个目录是空的（或还没连上被控机）")
-                                            .size(10.5)
-                                            .color(pal().dim),
-                                    );
-                                }
-                                for ent in &entries {
-                                    let text = if ent.dir {
-                                        format!("{}/", ent.name)
-                                    } else {
-                                        format!("{}   {}", ent.name, human_size(ent.size))
-                                    };
-                                    let is_sel = sel.as_deref() == Some(ent.name.as_str());
-                                    let r = ui.selectable_label(
-                                        is_sel,
-                                        RichText::new(text).size(11.5).color(if ent.dir {
-                                            pal().accent
-                                        } else {
-                                            pal().text
-                                        }),
-                                    );
-                                    if r.clicked() {
-                                        sel = Some(ent.name.clone());
-                                    }
-                                    if r.double_clicked() {
-                                        if ent.dir {
-                                            enter_dir = Some(remote_join(&self.fs_path, &ent.name));
-                                        } else {
-                                            take_back = Some(remote_join(&self.fs_path, &ent.name));
-                                        }
-                                    }
-                                }
-                            });
-                    });
-                    self.fs_sel = sel;
-
-                    if let Some(p) = enter_dir {
-                        self.fs_request_dir(&p);
-                    }
-
-                    ui.horizontal(|ui| {
-                        let sel_name = self.fs_sel.clone();
-                        let can_take = ready && sel_name.is_some();
-                        if ui
-                            .add_enabled(can_take, egui::Button::new("取回选中"))
-                            .clicked()
-                        {
-                            if let Some(n) = sel_name {
-                                let full = remote_join(&self.fs_path, &n);
-                                if let Some(service) = &self.service {
-                                    service.agent_more(serde_json::json!({
-                                        "cmd": "agent", "action": "file_get", "name": full
-                                    }));
-                                }
-                                self.toast(format!("已请求取回 {n}"), pal().accent);
-                            }
-                        }
-                        if let Some(p) = take_back {
-                            if let Some(service) = &self.service {
-                                service.agent_more(serde_json::json!({
-                                    "cmd": "agent", "action": "file_get", "name": p
-                                }));
-                            }
-                            self.toast("已请求取回（双击的文件）", pal().accent);
-                        }
-                        if let Some((name, bytes)) = ag.as_ref().and_then(|a| a.file.clone()) {
-                            ui.label(
-                                RichText::new(format!("已收齐：{name}（{}）", human_size(bytes)))
-                                    .size(10.5)
-                                    .color(pal().accent),
-                            );
-                            if ui.button("另存为…").clicked() {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_file_name(&name)
-                                    .save_file()
-                                {
-                                    if let Some(service) = &self.service {
-                                        service.agent_more(serde_json::json!({
-                                            "cmd": "agent", "action": "file_take",
-                                            "path": path.to_string_lossy()
-                                        }));
-                                    }
-                                    self.toast(
-                                        format!("已保存到 {}", path.to_string_lossy()),
-                                        pal().accent,
-                                    );
-                                }
-                            }
-                        }
-                    });
-                    if let Some(e) = ag.as_ref().and_then(|a| a.error.clone()) {
-                        ui.label(RichText::new(e).size(10.0).color(pal().warn));
-                    }
-
-                    ui.separator();
-
-                    // ── 主控 → 被控机：目标就是上面正在看的这个目录 ──
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("主控 → 被控机")
-                                .size(11.0)
-                                .color(pal().text)
-                                .strong(),
-                        );
-                        let dest = if self.fs_path.is_empty() {
-                            "被控机 用户目录".to_string()
-                        } else {
-                            self.fs_path.clone()
-                        };
-                        ui.label(RichText::new(format!("发送到 {dest}")).size(10.5).color(pal().dim));
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button("选择文件…").clicked() {
-                            if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                                for p in paths {
-                                    if !self.fs_local.contains(&p) {
-                                        self.fs_local.push(p);
-                                    }
-                                }
-                            }
-                        }
-                        if ui.button("选择文件夹…").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                let mut got = Vec::new();
-                                collect_files(&dir, &mut got, 0);
-                                let n = got.len();
-                                for p in got {
-                                    if !self.fs_local.contains(&p) {
-                                        self.fs_local.push(p);
-                                    }
-                                }
-                                self.toast(format!("从文件夹收了 {n} 个文件"), pal().accent);
-                            }
-                        }
-                        if ui.add_enabled(!self.fs_local.is_empty(), egui::Button::new("清空")).clicked() {
-                            self.fs_local.clear();
-                        }
-                    });
-
-                    if !self.fs_local.is_empty() {
-                        let total: u64 = self
-                            .fs_local
-                            .iter()
-                            .filter_map(|p| std::fs::metadata(p).ok())
-                            .map(|m| m.len())
-                            .sum();
-                        ui.label(
-                            RichText::new(format!(
-                                "已选 {} 个文件（{}）",
-                                self.fs_local.len(),
-                                human_size(total)
-                            ))
-                            .size(10.5)
-                            .color(pal().text),
-                        );
-                        let mut drop_idx: Option<usize> = None;
-                        egui::ScrollArea::vertical()
-                            .id_salt("kou-fs-local")
-                            .max_height(90.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                for (i, p) in self.fs_local.iter().enumerate() {
-                                    ui.horizontal(|ui| {
-                                        if ui.small_button("×").clicked() {
-                                            drop_idx = Some(i);
-                                        }
-                                        let name = p
-                                            .file_name()
-                                            .map(|s| s.to_string_lossy().to_string())
-                                            .unwrap_or_else(|| p.to_string_lossy().to_string());
-                                        ui.label(RichText::new(name).size(10.5).color(pal().dim));
-                                    });
-                                }
-                            });
-                        if let Some(i) = drop_idx {
-                            self.fs_local.remove(i);
-                        }
-                        if ui
-                            .add_enabled(ready, egui::Button::new("发送"))
-                            .clicked()
-                        {
-                            let dest = self.fs_path.clone();
-                            let mut ok = 0usize;
-                            let mut failed: Vec<String> = Vec::new();
-                            for p in &self.fs_local {
-                                let name = p
-                                    .file_name()
-                                    .map(|s| s.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| "file".into());
-                                let target = remote_join(&dest, &name);
-                                match std::fs::read(p) {
-                                    Ok(bytes) => {
-                                        use base64::Engine;
-                                        let b64 = base64::engine::general_purpose::STANDARD
-                                            .encode(&bytes);
-                                        if let Some(service) = &self.service {
-                                            service.agent_more(serde_json::json!({
-                                                "cmd": "agent", "action": "file_put",
-                                                "name": target, "data": b64
-                                            }));
-                                        }
-                                        ok += 1;
-                                    }
-                                    Err(e) => failed.push(format!("{name}：{e}")),
-                                }
-                            }
-                            if failed.is_empty() {
-                                self.toast(format!("已发 {ok} 个文件"), pal().accent);
-                                self.fs_local.clear();
-                                self.fs_request_dir(&dest);
-                            } else {
-                                self.toast(format!("{ok} 个已发，{} 个失败", failed.len()), pal().warn);
-                            }
-                        }
-                    }
-
-                    ui.separator();
-                    ui.label(
-                        RichText::new("被控机 agent 需要 --allow-fs 启动才允许浏览目录和收发文件")
-                            .size(10.0)
-                            .color(pal().dim),
-                    );
+                    self.file_panel(ui, ready, ag.as_ref());
                 });
             self.show_files = open;
         }
+    }
+
+    // ================= 文件传输（照 RustDesk 的双栏 + 任务队列） =================
+
+    fn file_panel(&mut self, ui: &mut egui::Ui, ready: bool, ag: Option<&crate::usb::AgentState>) {
+        // 任务进度：后台线程发完一块就往这里塞一条
+        while let Ok(m) = self.fs_job_rx.try_recv() {
+            if let Some(j) = self.fs_jobs.iter_mut().find(|j| j.id == m.id) {
+                j.done = m.done;
+                j.total = m.total.max(1);
+                j.state = m.state;
+                if !m.err.is_empty() {
+                    j.err = m.err;
+                }
+            }
+        }
+
+        // 同名覆盖确认
+        if let Some((names, files)) = self.fs_confirm.clone() {
+            let mut go = false;
+            let mut never = false;
+            let mut no = false;
+            egui::Window::new("同名文件已存在")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ui.ctx(), |ui| {
+                    let mut text = String::from("被控机当前目录已有同名文件：\n");
+                    for n in names.iter().take(6) {
+                        text.push_str(&format!("  {n}\n"));
+                    }
+                    if names.len() > 6 {
+                        text.push_str(&format!("  …… 等 {} 个\n", names.len()));
+                    }
+                    text.push_str("\n继续发送会覆盖它们。");
+                    ui.label(RichText::new(text).size(11.0).color(pal().text));
+                    ui.horizontal(|ui| {
+                        if ui.button("覆盖发送").clicked() {
+                            go = true;
+                        }
+                        if ui.button("以后不再提醒").clicked() {
+                            never = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            no = true;
+                        }
+                    });
+                });
+            if go || never {
+                if never {
+                    self.config.fs_overwrite = true;
+                    self.config.save();
+                }
+                self.fs_confirm = None;
+                let dest = self.fs_path.clone();
+                self.fs_start_jobs(files, &dest);
+            } else if no {
+                self.fs_confirm = None;
+                self.toast("已取消发送".to_string(), pal().dim);
+            }
+        }
+
+        // 第一次打开：先把本机目录和远端目录都拉一遍
+        if !self.fs_asked && ready {
+            self.fs_asked = true;
+            if self.fs_local_path.is_empty() {
+                self.fs_local_path = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+            }
+            self.fs_refresh_local();
+            let p = self.fs_path.clone();
+            self.fs_request_dir(&p);
+        }
+
+        // 远端目录回包同步（按 id 判新旧）
+        if let Some(ls) = ag.and_then(|a| a.ls.clone()) {
+            if ls.id != self.fs_loaded_id {
+                self.fs_loaded_id = ls.id;
+                self.fs_path = ls.path.clone();
+                self.fs_path_edit = ls.path.clone();
+                self.fs_err = ls.err.clone();
+                self.fs_list = Some(ls);
+            }
+        }
+
+        // 拖进来的文件直接进待发清单
+        let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
+        for f in dropped {
+            let p = f.path().to_path_buf();
+            if !p.as_os_str().is_empty() {
+                if p.is_dir() {
+                    let mut got = Vec::new();
+                    collect_files(&p, &mut got, 0);
+                    for g in got {
+                        if !self.fs_pending.contains(&g) {
+                            self.fs_pending.push(g);
+                        }
+                    }
+                } else if !self.fs_pending.contains(&p) {
+                    self.fs_pending.push(p);
+                }
+            }
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt("kou-fs-body")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.file_panel_body(ui, ready, ag);
+            });
+    }
+
+    /// 文件传输面板主体（双栏 + 待发 + 任务队列），放在滚动区里，窗口再小也不溢出。
+    fn file_panel_body(&mut self, ui: &mut egui::Ui, ready: bool, ag: Option<&crate::usb::AgentState>) {
+        let mut lpath = self.fs_local_path.clone();
+        let lentries = self.fs_local_entries.clone();
+        let mut lsel = self.fs_local_sel.clone();
+        let rpath = self.fs_path.clone();
+        let rentries = self.fs_list.as_ref().map(|l| l.entries.clone()).unwrap_or_default();
+        let mut rsel = self.fs_sel.clone();
+        let mut newdir = self.fs_newdir.clone();
+        let mut rename_buf = self.fs_rename.as_ref().map(|r| r.1.clone()).unwrap_or_default();
+        let renaming = self.fs_rename.as_ref().map(|r| r.0.clone());
+        let rerr = self.fs_err.clone();
+
+        // 动作收集（闭包里只写这些局部变量，出来再动手，避免借用打架）
+        let mut go_local: Option<String> = None;
+        let mut refresh_local = false;
+        let mut go_remote: Option<String> = None;
+        let mut send_one: Option<String> = None;
+        let mut take_one: Option<String> = None;
+        let mut del_one: Option<String> = None;
+        let mut rename_start: Option<String> = None;
+        let mut rename_ok = false;
+        let mut rename_cancel = false;
+        let mut mkdir: Option<String> = None;
+        let mut pick_files = false;
+        let mut pick_dir = false;
+        let mut send_pending = false;
+        let mut clear_pending = false;
+        let mut drop_pending: Option<usize> = None;
+        let mut cancel_job: Option<u64> = None;
+        let mut clear_jobs = false;
+        let mut save_file: Option<String> = None;
+
+        ui.columns(2, |cols| {
+            // —— 左：本机 ——
+            let ui = &mut cols[0];
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("本机").size(11.0).color(pal().text).strong());
+                let parent = parent_of(&lpath);
+                if ui.add_enabled(parent.is_some(), egui::Button::new("上级")).clicked() {
+                    if let Some(p) = parent {
+                        go_local = Some(p);
+                    }
+                }
+                if ui.button("刷新").clicked() {
+                    refresh_local = true;
+                }
+            });
+            ui.label(RichText::new(&lpath).size(9.5).color(pal().dim));
+            egui::ScrollArea::vertical()
+                .id_salt("kou-fs-local-list")
+                .max_height(160.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (name, dir, size) in &lentries {
+                        let text = if *dir {
+                            format!("{name}/")
+                        } else {
+                            format!("{name}   {}", human_size(*size))
+                        };
+                        let sel = lsel.as_deref() == Some(name.as_str());
+                        let r = ui.selectable_label(
+                            sel,
+                            RichText::new(text).size(11.0).color(if *dir { pal().accent } else { pal().text }),
+                        );
+                        if r.clicked() {
+                            lsel = Some(name.clone());
+                        }
+                        if r.double_clicked() {
+                            if *dir {
+                                go_local = Some(join_local(&lpath, name));
+                            } else {
+                                lsel = Some(name.clone());
+                            }
+                        }
+                    }
+                });
+            ui.horizontal(|ui| {
+                let sel_is_file = lsel
+                    .as_ref()
+                    .map(|n| lentries.iter().any(|(e, d, _)| e == n && !d))
+                    .unwrap_or(false);
+                if ui
+                    .add_enabled(ready && sel_is_file, egui::Button::new("发送 →"))
+                    .clicked()
+                {
+                    if let Some(n) = &lsel {
+                        send_one = Some(n.clone());
+                    }
+                }
+                if ui.button("选择文件…").clicked() {
+                    pick_files = true;
+                }
+                if ui.button("选文件夹…").clicked() {
+                    pick_dir = true;
+                }
+            });
+
+            // —— 右：被控机 ——
+            let ui = &mut cols[1];
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("被控机").size(11.0).color(pal().text).strong());
+                let parent = self_parent(&rpath);
+                if ui.add_enabled(parent.is_some(), egui::Button::new("上级")).clicked() {
+                    if let Some(p) = parent {
+                        go_remote = Some(p);
+                    }
+                }
+                if ui.button("刷新").clicked() {
+                    go_remote = Some(rpath.clone());
+                }
+            });
+            ui.label(RichText::new(&rpath).size(9.5).color(pal().dim));
+            if let Some(e) = &rerr {
+                ui.label(RichText::new(e).size(9.5).color(pal().warn));
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("kou-fs-remote-list")
+                .max_height(160.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if rentries.is_empty() && rerr.is_none() {
+                        ui.label(RichText::new("空目录（或还没连上被控机）").size(10.0).color(pal().dim));
+                    }
+                    for ent in &rentries {
+                        let text = if ent.dir {
+                            format!("{}/", ent.name)
+                        } else {
+                            format!("{}   {}", ent.name, human_size(ent.size))
+                        };
+                        let sel = rsel.as_deref() == Some(ent.name.as_str());
+                        let r = ui.selectable_label(
+                            sel,
+                            RichText::new(text).size(11.0).color(if ent.dir { pal().accent } else { pal().text }),
+                        );
+                        if r.clicked() {
+                            rsel = Some(ent.name.clone());
+                        }
+                        if r.double_clicked() {
+                            if ent.dir {
+                                go_remote = Some(remote_join(&rpath, &ent.name));
+                            } else {
+                                take_one = Some(ent.name.clone());
+                            }
+                        }
+                    }
+                });
+            ui.horizontal(|ui| {
+                let sel = rsel.clone();
+                let is_dir = sel
+                    .as_ref()
+                    .map(|n| rentries.iter().any(|e| &e.name == n && e.dir))
+                    .unwrap_or(false);
+                if ui
+                    .add_enabled(ready && sel.is_some() && !is_dir, egui::Button::new("← 取回"))
+                    .clicked()
+                {
+                    take_one = sel.clone();
+                }
+                if ui
+                    .add_enabled(ready && sel.is_some(), egui::Button::new("删除"))
+                    .on_hover_text("文件直接删；目录只能删空的")
+                    .clicked()
+                {
+                    del_one = sel.clone();
+                }
+                if ui
+                    .add_enabled(ready && sel.is_some(), egui::Button::new("改名"))
+                    .clicked()
+                {
+                    rename_start = sel.clone();
+                }
+            });
+        });
+
+        // 改名输入（单独一行，避免挤在双栏里）
+        if let Some(old) = &renaming {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("改名 {old} →")).size(10.5).color(pal().text));
+                ui.add(
+                    egui::TextEdit::singleline(&mut rename_buf)
+                        .desired_width(180.0)
+                        .hint_text("新名字"),
+                );
+                if ui.button("确定").clicked() {
+                    rename_ok = true;
+                }
+                if ui.button("取消").clicked() {
+                    rename_cancel = true;
+                }
+            });
+        }
+
+        // 新建文件夹
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut newdir)
+                    .hint_text("在被控机当前目录新建文件夹")
+                    .desired_width(180.0),
+            );
+            let name = newdir.trim().to_string();
+            if ui
+                .add_enabled(ready && !name.is_empty(), egui::Button::new("新建"))
+                .clicked()
+            {
+                mkdir = Some(name);
+            }
+        });
+
+        // —— 待发清单 ——
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("待发").size(11.0).color(pal().text).strong());
+            if self.fs_pending.is_empty() {
+                ui.label(
+                    RichText::new("把文件拖进窗口，或点左边「选择文件…」")
+                        .size(10.0)
+                        .color(pal().dim),
+                );
+            } else {
+                let total: u64 = self
+                    .fs_pending
+                    .iter()
+                    .filter_map(|p| std::fs::metadata(p).ok())
+                    .map(|m| m.len())
+                    .sum();
+                ui.label(
+                    RichText::new(format!("{} 个（{}）", self.fs_pending.len(), human_size(total)))
+                        .size(10.5)
+                        .color(pal().text),
+                );
+                if ui.add_enabled(ready, egui::Button::new("发送全部 →")).clicked() {
+                    send_pending = true;
+                }
+                if ui.button("清空").clicked() {
+                    clear_pending = true;
+                }
+            }
+        });
+        if !self.fs_pending.is_empty() {
+            egui::ScrollArea::horizontal()
+                .id_salt("kou-fs-pending")
+                .max_height(24.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (i, p) in self.fs_pending.iter().enumerate() {
+                            let name = p
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            if ui.small_button(format!("{name} ×")).clicked() {
+                                drop_pending = Some(i);
+                            }
+                        }
+                    });
+                });
+        }
+
+        // —— 任务队列 ——
+        if !self.fs_jobs.is_empty() {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("传输").size(11.0).color(pal().text).strong());
+                if ui.small_button("清除已完成").clicked() {
+                    clear_jobs = true;
+                }
+            });
+            egui::ScrollArea::vertical()
+                .id_salt("kou-fs-jobs")
+                .max_height(90.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for j in self.fs_jobs.iter() {
+                        ui.horizontal(|ui| {
+                            let frac = if j.total == 0 { 0.0 } else { j.done as f32 / j.total as f32 };
+                            let secs = j.started.elapsed().as_secs_f64().max(0.05);
+                            let speed = j.done as f64 / secs;
+                            let label = match j.state {
+                                JobState::Running => format!(
+                                    "{}  {} / {}  {}/s",
+                                    j.name,
+                                    human_size(j.done),
+                                    human_size(j.total),
+                                    human_size(speed as u64)
+                                ),
+                                JobState::Done => format!("{}  完成（{}）", j.name, human_size(j.total)),
+                                JobState::Cancelled => format!("{}  已取消", j.name),
+                                JobState::Failed => format!("{}  失败：{}", j.name, j.err),
+                            };
+                            let color = match j.state {
+                                JobState::Running => pal().text,
+                                JobState::Done => pal().accent,
+                                _ => pal().warn,
+                            };
+                            ui.add(
+                                egui::ProgressBar::new(frac.clamp(0.0, 1.0))
+                                    .desired_width(150.0)
+                                    .text(RichText::new(label).size(9.5).color(color)),
+                            );
+                            if j.state == JobState::Running && ui.small_button("取消").clicked() {
+                                cancel_job = Some(j.id);
+                            }
+                        });
+                    }
+                });
+        }
+
+        // —— 接收进度 / 另存为 ——
+        if let Some((name, got, total)) = ag.and_then(|a| a.rx.clone()) {
+            let frac = if total == 0 { 0.0 } else { got as f32 / total as f32 };
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::ProgressBar::new(frac.clamp(0.0, 1.0))
+                        .desired_width(200.0)
+                        .text(RichText::new(format!("接收 {name}")).size(9.5)),
+                );
+                ui.label(RichText::new(format!("{got}/{total} 片")).size(9.5).color(pal().dim));
+            });
+        }
+        if let Some((name, bytes)) = ag.and_then(|a| a.file.clone()) {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("已收齐：{name}（{}）", human_size(bytes)))
+                        .size(10.5)
+                        .color(pal().accent),
+                );
+                if ui.button("另存为…").clicked() {
+                    save_file = Some(name.clone());
+                }
+            });
+        }
+
+        ui.label(
+            RichText::new("被控机 agent 需要 --allow-fs 才能浏览目录和收发文件；拖动本机文件到窗口可直接入队")
+                .size(9.5)
+                .color(pal().dim),
+        );
+
+        // ================= 执行动作 =================
+        // 把 self 的局部快照写回（先在闭包里改的）
+        self.fs_local_sel = lsel;
+        self.fs_sel = rsel;
+        self.fs_newdir = newdir;
+
+        if let Some(p) = go_local {
+            self.fs_local_path = p;
+            self.fs_refresh_local();
+        } else if refresh_local {
+            self.fs_refresh_local();
+        }
+        if let Some(n) = send_one {
+            let p = std::path::PathBuf::from(join_local(&lpath, &n));
+            self.fs_enqueue(vec![p]);
+        }
+        if pick_files {
+            if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                for p in paths {
+                    if !self.fs_pending.contains(&p) {
+                        self.fs_pending.push(p);
+                    }
+                }
+            }
+        }
+        if pick_dir {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                let mut got = Vec::new();
+                collect_files(&dir, &mut got, 0);
+                let n = got.len();
+                for p in got {
+                    if !self.fs_pending.contains(&p) {
+                        self.fs_pending.push(p);
+                    }
+                }
+                self.toast(format!("从文件夹收了 {n} 个文件"), pal().accent);
+            }
+        }
+        if send_pending {
+            let files = self.fs_pending.clone();
+            self.fs_pending.clear();
+            self.fs_enqueue(files);
+        }
+        if clear_pending {
+            self.fs_pending.clear();
+        }
+        if let Some(i) = drop_pending {
+            if i < self.fs_pending.len() {
+                self.fs_pending.remove(i);
+            }
+        }
+        if let Some(p) = go_remote {
+            self.fs_request_dir(&p);
+        }
+        if let Some(n) = take_one {
+            let full = remote_join(&self.fs_path, &n);
+            if let Some(service) = &self.service {
+                service.agent_more(serde_json::json!({
+                    "cmd": "agent", "action": "file_get", "name": full
+                }));
+            }
+            self.toast(format!("正在取回 {n}"), pal().accent);
+        }
+        if let Some(n) = del_one {
+            let full = remote_join(&self.fs_path, &n);
+            if let Some(service) = &self.service {
+                service.agent_more(serde_json::json!({
+                    "cmd": "agent", "action": "rm", "path": full
+                }));
+            }
+            self.toast(format!("已请求删除 {n}"), pal().warn);
+            let p = self.fs_path.clone();
+            self.fs_request_dir(&p);
+        }
+        if let Some(old) = rename_start {
+            self.fs_rename = Some((old.clone(), old));
+        }
+        if rename_ok {
+            if let Some((old, _)) = self.fs_rename.clone() {
+                let full = remote_join(&self.fs_path, &old);
+                if let Some(service) = &self.service {
+                    service.agent_more(serde_json::json!({
+                        "cmd": "agent", "action": "rename",
+                        "path": full, "new_name": rename_buf.trim()
+                    }));
+                }
+                let p = self.fs_path.clone();
+                self.fs_request_dir(&p);
+            }
+            self.fs_rename = None;
+        } else if rename_cancel {
+            self.fs_rename = None;
+        }
+        if let Some(n) = mkdir {
+            let parent = self.fs_path.clone();
+            if let Some(service) = &self.service {
+                service.agent_more(serde_json::json!({
+                    "cmd": "agent", "action": "mkdir", "path": parent, "name": n
+                }));
+            }
+            let p = self.fs_path.clone();
+            self.fs_request_dir(&p);
+        }
+        if let Some(id) = cancel_job {
+            if let Some(j) = self.fs_jobs.iter().find(|j| j.id == id) {
+                j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if clear_jobs {
+            self.fs_jobs.retain(|j| j.state == JobState::Running);
+        }
+        if let Some(name) = save_file {
+            if let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() {
+                if let Some(service) = &self.service {
+                    service.agent_more(serde_json::json!({
+                        "cmd": "agent", "action": "file_take",
+                        "path": path.to_string_lossy()
+                    }));
+                }
+                self.toast(format!("已保存到 {}", path.to_string_lossy()), pal().accent);
+            }
+        }
+    }
+
+    /// 重新读一遍本机当前目录。
+    fn fs_refresh_local(&mut self) {
+        self.fs_local_entries = read_local_dir(&self.fs_local_path);
+        self.fs_local_sel = None;
+    }
+
+    /// 把一批本机文件排进发送队列，后台分片发送（每块回报进度）。
+    fn fs_enqueue(&mut self, files: Vec<std::path::PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        let dest = self.fs_path.clone();
+        // 远端同名覆盖提醒：拿当前目录列表比一比
+        let existing: Vec<String> = self
+            .fs_list
+            .as_ref()
+            .map(|l| l.entries.iter().filter(|e| !e.dir).map(|e| e.name.clone()).collect())
+            .unwrap_or_default();
+        let conflicts: Vec<String> = files
+            .iter()
+            .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+            .filter(|n| existing.contains(n))
+            .collect();
+        if !conflicts.is_empty() && !self.config.fs_overwrite {
+            self.fs_confirm = Some((conflicts, files));
+            return;
+        }
+        self.fs_start_jobs(files, &dest);
+    }
+
+    /// 真正开跑：每个文件一个任务，后台线程里逐片发。
+    fn fs_start_jobs(&mut self, files: Vec<std::path::PathBuf>, dest: &str) {
+        let bus = match &self.service {
+            Some(Service::Bus(b)) => Some(std::sync::Arc::clone(b)),
+            _ => None,
+        };
+        for p in files {
+            let name = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            let total = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let id = self.fs_job_seq;
+            self.fs_job_seq += 1;
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.fs_jobs.insert(
+                0,
+                FsJob {
+                    id,
+                    name: name.clone(),
+                    path: p.to_string_lossy().to_string(),
+                    total,
+                    done: 0,
+                    state: JobState::Running,
+                    err: String::new(),
+                    started: std::time::Instant::now(),
+                    cancel: std::sync::Arc::clone(&cancel),
+                },
+            );
+            let target = remote_join(dest, &name);
+            let tx = self.fs_job_tx.clone();
+            let Some(bus) = bus.clone() else {
+                if let Some(j) = self.fs_jobs.iter_mut().find(|j| j.id == id) {
+                    j.state = JobState::Failed;
+                    j.err = "没有连上核心服务".into();
+                }
+                continue;
+            };
+            std::thread::spawn(move || {
+                let bytes = match std::fs::read(&p) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = tx.send(JobMsg {
+                            id,
+                            done: 0,
+                            total,
+                            state: JobState::Failed,
+                            err: format!("读不到文件：{e}"),
+                        });
+                        return;
+                    }
+                };
+                use base64::Engine;
+                let chunk = 32 * 1024usize;
+                let total_chunks = bytes.len().div_ceil(chunk).max(1) as u64;
+                let mut sent: u64 = 0;
+                for (i, part) in bytes.chunks(chunk).enumerate() {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = tx.send(JobMsg {
+                            id,
+                            done: sent,
+                            total,
+                            state: JobState::Cancelled,
+                            err: String::new(),
+                        });
+                        return;
+                    }
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(part);
+                    bus.agent_more(serde_json::json!({
+                        "cmd": "agent", "action": "raw",
+                        "sub": {
+                            "cmd": "file_put", "id": id, "name": target,
+                            "seq": i, "total": total_chunks, "data": b64,
+                            "last": (i as u64) + 1 == total_chunks
+                        }
+                    }));
+                    sent = (((i as u64) + 1) * chunk as u64).min(bytes.len() as u64);
+                    let _ = tx.send(JobMsg {
+                        id,
+                        done: sent,
+                        total: bytes.len() as u64,
+                        state: JobState::Running,
+                        err: String::new(),
+                    });
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let _ = tx.send(JobMsg {
+                    id,
+                    done: bytes.len() as u64,
+                    total: bytes.len() as u64,
+                    state: JobState::Done,
+                    err: String::new(),
+                });
+            });
+        }
+        let p = dest.to_string();
+        self.fs_request_dir(&p);
     }
 
     /// 让被控机列一个目录（文件浏览器的"进入目录"动作）。
@@ -4614,4 +5021,79 @@ fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth
             }
         }
     }
+}
+
+/// 一个文件传输任务的状态。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JobState {
+    Running,
+    Done,
+    Cancelled,
+    Failed,
+}
+
+/// 一个文件传输任务（主控 → 被控机）。
+pub struct FsJob {
+    pub id: u64,
+    pub name: String,
+    /// 本机源文件路径
+    pub path: String,
+    pub total: u64,
+    pub done: u64,
+    pub state: JobState,
+    pub err: String,
+    pub started: std::time::Instant,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// 后台发送线程每发一块就回一条这个。
+pub struct JobMsg {
+    pub id: u64,
+    pub done: u64,
+    pub total: u64,
+    pub state: JobState,
+    pub err: String,
+}
+
+/// 读本机目录（不排序太乱：目录优先 + 名称不区分大小写）。
+fn read_local_dir(path: &str) -> Vec<(String, bool, u64)> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name == ".DS_Store" {
+                continue;
+            }
+            let meta = ent.metadata().ok();
+            let dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            out.push((name, dir, size));
+        }
+    }
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+    out
+}
+
+/// 本机路径拼接。
+fn join_local(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        return name.to_string();
+    }
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// 本机上级目录（到根就返回 None）。
+fn parent_of(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    p.parent().map(|x| x.to_string_lossy().to_string())
+}
+
+/// 被控机上级目录：Windows 的 `C:\` 也能正确回到根。
+fn self_parent(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    p.parent().map(|x| x.to_string_lossy().to_string()).filter(|s| !s.is_empty())
 }

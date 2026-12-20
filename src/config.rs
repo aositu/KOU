@@ -48,6 +48,9 @@ pub struct Config {
     /// 默认 false：全屏把顶栏让给画面，鼠标移到屏幕顶部边缘才浮出来
     /// （带外管理最常做的事就是"看画面"，顶栏一直占着反而挡内容）。
     pub fs_pin_bar: bool,
+    /// 文件传输时不再询问就直接覆盖被控机同名文件
+    #[serde(default)]
+    pub fs_overwrite: bool,
     /// 全屏浮层顶栏在鼠标离开后还撑多久（毫秒），嫌收得太快就调大
     pub fs_bar_hide_ms: u64,
     /// 是否开启浏览器访问（由核心服务监听，关掉桌面窗口也照旧可用）。
@@ -116,6 +119,7 @@ impl Default for Config {
             key_hold_ms: 40,
             show_side: true,
             fs_pin_bar: false,
+            fs_overwrite: false,
             fs_bar_hide_ms: 0,
             web_enabled: false,
             web_port: 7788,
