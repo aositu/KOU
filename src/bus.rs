@@ -271,6 +271,7 @@ fn sync_web(hub: &Hub) {
         crate::web::WebDevice::Core(Arc::clone(&hub.service)),
         opts,
         Some(hub.record_ctl()),
+        hub.vid_tx.lock().ok().and_then(|g| g.clone()),
     ) {
         Ok(h) => {
             let url = h.url();
@@ -757,6 +758,8 @@ pub fn run_core() -> Result<()> {
     let video_shared = video_link.as_ref().map(|l| Arc::clone(&l.shared));
 
     let (rec_tx, rec_rx) = bounded::<RecMsg>(6);
+    // 换分辨率通道必须早于 sync_web 建好，否则 Web 那一侧会拿到 None
+    let (vid_tx, vid_rx) = bounded::<Option<(u32, u32)>>(4);
     let hub = Arc::new(Hub {
         service: Arc::clone(&service),
         shared: Arc::clone(&shared),
@@ -770,7 +773,7 @@ pub fn run_core() -> Result<()> {
         rec_state: Arc::new(Mutex::new(RecState::default())),
         last_size: Mutex::new(None),
         rec_tx: rec_tx.clone(),
-        vid_tx: Mutex::new(None),
+        vid_tx: Mutex::new(Some(vid_tx)),
     });
 
     // 录制线程：独占 Recorder（不是 Send），finish() 也不会卡住帧泵
@@ -792,10 +795,6 @@ pub fn run_core() -> Result<()> {
 
     // 帧泵：取最新帧 → 广播给所有客户端（同一帧只序列化一次）
     // 帧泵 + 采集监督：同一帧只序列化一次；收到"换分辨率"就把采集卡重开一遍。
-    let (vid_tx, vid_rx) = bounded::<Option<(u32, u32)>>(4);
-    if let Ok(mut g) = hub.vid_tx.lock() {
-        *g = Some(vid_tx);
-    }
     if video_link.is_some() {
         let hub = Arc::clone(&hub);
         let cfg0 = cfg.clone();

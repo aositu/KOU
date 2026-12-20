@@ -30,6 +30,53 @@ const APP_TITLE: &str = "KVM Card Mini";
 ///
 /// 用户的典型现场：机器上挂着以太网 + EasyTier + 某 VPN 的 utun，浏览器打开
 /// "app 显示的那个链接"却不通。这里一条一条打印通/不通，省得来回猜。
+/// 中转接口地址（本机回环 + token）。
+fn clip_bridge_url(cfg: &kvm_card_mini::config::Config) -> String {
+    format!(
+        "http://127.0.0.1:{}/api/clip?t={}",
+        cfg.web_port, cfg.web_token
+    )
+}
+
+/// `--clip-get`：把被控机经中转页上传的剪贴板取回，写进本机系统剪贴板。
+fn clip_get() -> Result<()> {
+    let cfg = kvm_card_mini::config::Config::load();
+    let url = clip_bridge_url(&cfg);
+    let body = kvm_card_mini::netinfo::http_request("GET", &url, &cfg.web_token, None)
+        .map_err(|e| anyhow::anyhow!("{e}（浏览器访问没开？先启动客户端并在侧栏打开『远程访问』）"))?;
+    let text = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v["text"].as_str().map(|s| s.to_string()))
+        .unwrap_or_default();
+    if text.is_empty() {
+        println!("中转槽是空的：被控机还没上传。");
+        return Ok(());
+    }
+    let n = text.chars().count();
+    if kvm_card_mini::clipboard::write(&text) {
+        println!("已取回 {n} 字，并写进系统剪贴板。");
+    } else {
+        println!("已取回 {n} 字，但写系统剪贴板失败。");
+    }
+    Ok(())
+}
+
+/// `--clip-put`：把本机系统剪贴板放进中转槽，等被控机在 /clip 页面取走。
+fn clip_put() -> Result<()> {
+    let cfg = kvm_card_mini::config::Config::load();
+    let text = kvm_card_mini::clipboard::read().unwrap_or_default();
+    if text.is_empty() {
+        println!("系统剪贴板是空的。");
+        return Ok(());
+    }
+    let url = clip_bridge_url(&cfg);
+    let n = text.chars().count();
+    kvm_card_mini::netinfo::http_request("POST", &url, &cfg.web_token, Some(&text))
+        .map_err(|e| anyhow::anyhow!("{e}（浏览器访问没开？）"))?;
+    println!("已放进中转槽（{n} 字）。");
+    Ok(())
+}
+
 fn net_diag() -> Result<()> {
     let cfg = kvm_card_mini::config::Config::load();
     let port = cfg.web_port;
@@ -100,6 +147,12 @@ fn main() -> Result<()> {
     }
     if args.iter().any(|a| a == "--net-diag") {
         return net_diag();
+    }
+    if args.iter().any(|a| a == "--clip-get") {
+        return clip_get();
+    }
+    if args.iter().any(|a| a == "--clip-put") {
+        return clip_put();
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_help();
@@ -322,6 +375,8 @@ fn print_help() {
   {bin} --probe        命令行自检：USB 描述符、读状态应答、USB 切换状态
   {bin} --probe-camera 列出系统摄像头（只枚举，不打开，不需要相机权限）
   {bin} --net-diag   逐个网卡探测网页服务（浏览器打不开时先跑这个）
+  {bin} --clip-put   把系统剪贴板放进中转槽（被控机在 /clip 页面取走）
+  {bin} --clip-get   取回被控机经 /clip 上传的剪贴板，写进系统剪贴板
   {bin} --selftest-input 真发一遍键鼠报文（验证卡是否接受写入）
   {bin} --audio-probe    打开采集卡的 UAC 输入 3 秒，看能否收到被控机声音
   {bin} --shot-once      取一帧存 PNG（验证截图链路，不开窗口）

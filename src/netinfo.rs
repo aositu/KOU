@@ -170,3 +170,64 @@ pub fn probe_all(port: u16, token: &str) -> Vec<(String, String, Probe)> {
     }
     out
 }
+
+/// 极简 HTTP 请求（够用就好：一次一连接、读完就关，不引 HTTP 客户端依赖）。
+///
+/// 用途：桌面端去网页服务取"被控机粘贴过来的剪贴板"、网页端轮询状态。
+pub fn http_request(method: &str, url: &str, token: &str, body: Option<&str>) -> Result<String, String> {
+    // 拆 http://host:port/path
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "只支持 http://".to_string())?;
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| "端口不合法".to_string())?),
+        None => (hostport, 80),
+    };
+    let addr: SocketAddr = format!("{host}:{port}")
+        .parse()
+        .map_err(|e| format!("地址不合法：{e}"))?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).map_err(|e| format!("连接失败：{e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(2500)));
+
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: kvm-card-mini\r\nConnection: close\r\n"
+    );
+    if !token.is_empty() {
+        head.push_str(&format!("X-Token: {token}\r\n"));
+    }
+    if let Some(b) = body {
+        head.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+        head.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).map_err(|e| format!("发送失败：{e}"))?;
+    if let Some(b) = body {
+        stream.write_all(b.as_bytes()).map_err(|e| format!("发送失败：{e}"))?;
+    }
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| format!("读取失败：{e}"))?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (status_line, rest) = text
+        .split_once("\r\n")
+        .ok_or_else(|| "响应不完整".to_string())?;
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| format!("响应异常：{status_line}"))?;
+    if code >= 400 {
+        return Err(format!("HTTP {code}"));
+    }
+    // 跳过响应头（顺便不管 chunked：网页服务自己发的是固定长度）
+    let body_text = match rest.split_once("\r\n\r\n") {
+        Some((_, b)) => b.to_string(),
+        None => String::new(),
+    };
+    Ok(body_text)
+}

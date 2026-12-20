@@ -1051,6 +1051,83 @@ impl App {
         service.send_urgent(self.kbd.packet());
     }
 
+    fn system_clipboard_read() -> Option<String> {
+        crate::clipboard::read()
+    }
+
+    fn system_clipboard_write(text: &str) -> bool {
+        crate::clipboard::write(text)
+    }
+
+    /// 剪贴板中转接口地址（本机回环，带 token）。
+    fn clip_bridge_url(&self) -> String {
+        format!(
+            "http://127.0.0.1:{}/api/clip?t={}",
+            self.config.web_port, self.config.web_token
+        )
+    }
+
+    /// 被控机用的中转页地址（给用户复制/打开）。
+    fn clip_page_url(&self) -> String {
+        let host = crate::web::local_ip().unwrap_or_else(|| "127.0.0.1".into());
+        format!(
+            "http://{host}:{}/clip?t={}",
+            self.config.web_port, self.config.web_token
+        )
+    }
+
+    /// 取回被控机经网页中转上传的剪贴板，写进本机系统剪贴板。
+    fn fetch_remote_clip(&mut self) {
+        let url = self.clip_bridge_url();
+        let token = self.config.web_token.clone();
+        match crate::netinfo::http_request("GET", &url, &token, None) {
+            Ok(body) => {
+                let text = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["text"].as_str().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    self.toast("中转槽是空的：被控机还没上传", WARN);
+                    return;
+                }
+                let n = text.chars().count();
+                if Self::system_clipboard_write(&text) {
+                    self.clipboard = text;
+                    self.toast(format!("已取回被控机剪贴板（{n} 字），已写进系统剪贴板"), ACCENT);
+                } else {
+                    self.clipboard = text;
+                    self.toast("已取回内容到输入框，但写系统剪贴板失败", WARN);
+                }
+            }
+            Err(e) => self.toast(
+                format!("取回失败：{e}（浏览器访问没开？看侧栏「远程访问」）"),
+                BAD,
+            ),
+        }
+    }
+
+    /// 把本机剪贴板放进中转槽（被控机在 /clip 页面点「取回主控剪贴板」）。
+    fn push_clip_to_bridge(&mut self) {
+        let Some(text) = Self::system_clipboard_read() else {
+            self.toast("读不到系统剪贴板", BAD);
+            return;
+        };
+        if text.is_empty() {
+            self.toast("系统剪贴板是空的", WARN);
+            return;
+        }
+        let url = self.clip_bridge_url();
+        let token = self.config.web_token.clone();
+        let n = text.chars().count();
+        match crate::netinfo::http_request("POST", &url, &token, Some(&text)) {
+            Ok(_) => {
+                self.clipboard = text;
+                self.toast(format!("已放进中转槽（{n} 字），被控机可在 /clip 取走"), ACCENT);
+            }
+            Err(e) => self.toast(format!("放进中转失败：{e}"), BAD),
+        }
+    }
+
     fn paste(&mut self) {
         if !self.connected() {
             return;
@@ -1765,6 +1842,76 @@ impl App {
                 self.clipboard.clear();
             }
         });
+
+        // 与主控机系统剪贴板互通的四个动作
+        let bridge_on = self
+            .shared
+            .web_info()
+            .map(|w| w.on)
+            .unwrap_or(false);
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("读本机剪贴板")
+                .on_hover_text("把主控机系统剪贴板读进下面的输入框")
+                .clicked()
+            {
+                match Self::system_clipboard_read() {
+                    Some(t) if !t.is_empty() => {
+                        let n = t.chars().count();
+                        self.clipboard = t;
+                        self.toast(format!("已读入系统剪贴板（{n} 字）"), ACCENT);
+                    }
+                    _ => self.toast("系统剪贴板是空的（或读不到）", WARN),
+                }
+            }
+            if ui
+                .add_enabled(
+                    connected && !sending,
+                    egui::Button::new("发送本机剪贴板"),
+                )
+                .on_hover_text("读系统剪贴板并逐字打到被控机（走 HID，仅 ASCII 可靠）")
+                .clicked()
+            {
+                match Self::system_clipboard_read() {
+                    Some(t) if !t.is_empty() => {
+                        self.clipboard = t;
+                        self.paste();
+                    }
+                    _ => self.toast("系统剪贴板是空的（或读不到）", WARN),
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(bridge_on, egui::Button::new("取回被控机"))
+                .on_hover_text("被控机在 /clip 页面粘贴并上传后，这里一键写进本机剪贴板")
+                .clicked()
+            {
+                self.fetch_remote_clip();
+            }
+            if ui
+                .add_enabled(bridge_on, egui::Button::new("放进中转"))
+                .on_hover_text("把本机剪贴板放进中转槽，被控机在 /clip 页面取走")
+                .clicked()
+            {
+                self.push_clip_to_bridge();
+            }
+            if ui
+                .add_enabled(bridge_on, egui::Button::new("复制中转页"))
+                .on_hover_text("给被控机的浏览器打开（需要被控机能访问到这台机器）")
+                .clicked()
+            {
+                ui.ctx().copy_text(self.clip_page_url());
+                self.toast("中转页链接已复制", ACCENT);
+            }
+        });
+        ui.label(
+            RichText::new("双向说明：主控 → 被控机走 HID 打字（无网也能用，仅 ASCII）；\
+             被控机 → 主控需要被控机浏览器打开中转页上传（KVM 卡没有数据回传通道）")
+                .size(10.0)
+                .color(DIM),
+        );
 
         Self::section(ui, "USB 切换 / 供电");
         ui.horizontal_wrapped(|ui| {

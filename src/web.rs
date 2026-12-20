@@ -110,6 +110,18 @@ impl WebDevice {
             WebDevice::Client(s) => s.set_connect(on),
         }
     }
+
+    /// 换采集分辨率：基础是"交给真正持卡的那一方"。
+    ///
+    /// - Core：本进程就是核心服务，直接把命令发给采集监督线程（不能自己开相机，
+    ///   那张卡已经被同一个进程占着）。
+    /// - Client：一条 JSON 命令发回去，由核心服务执行。
+    fn set_video_res(&self, res: &str) -> bool {
+        match self {
+            WebDevice::Core(_) => false, // 由 AppState.vid_tx 兜，见 api_video
+            WebDevice::Client(s) => s.set_video_res(res),
+        }
+    }
 }
 
 struct AppState {
@@ -120,6 +132,13 @@ struct AppState {
     token: String,
     started: Instant,
     last_hit: Arc<Mutex<Option<Instant>>>,
+    /// 剪贴板中转槽：被控机在自己的浏览器里粘贴 → 存这里 → 桌面端取回写进系统剪贴板。
+    ///
+    /// 为什么需要它：KVM 卡只有 HID 一条上行通道（被控机 → 卡只有状态位），
+    /// 物理上没有"把被控机剪贴板送回来"的线路，必须借一台能被控机访问的服务做中转。
+    clip: Arc<Mutex<String>>,
+    /// 核心服务内嵌时：换分辨率的入口（采集监督线程的收件箱）。
+    vid_tx: Option<crossbeam_channel::Sender<Option<(u32, u32)>>>,
 }
 
 /// 在本进程里起一个网页服务（核心服务用）。
@@ -130,6 +149,7 @@ pub fn start(
     service: WebDevice,
     opts: WebOptions,
     record: Option<crate::bus::RecordCtl>,
+    vid_tx: Option<crossbeam_channel::Sender<Option<(u32, u32)>>>,
 ) -> Result<WebHandle> {
     let addr: SocketAddr = format!("{}:{}", opts.host, opts.port)
         .parse()
@@ -150,6 +170,8 @@ pub fn start(
         token: opts.token.clone(),
         started: Instant::now(),
         last_hit: Arc::clone(&last_hit),
+        clip: Arc::new(Mutex::new(String::new())),
+        vid_tx,
     });
     let app = build_app(Arc::clone(&state));
 
@@ -212,6 +234,9 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/status", get(api_status))
         .route("/api/devices", get(api_devices))
         .route("/api/record", get(api_record))
+        .route("/api/video", get(api_video))
+        .route("/api/clip", get(api_clip_get).post(api_clip_post))
+        .route("/clip", get(clip_page))
         .with_state(state)
 }
 
@@ -246,12 +271,17 @@ async fn run_standalone(opts: WebOptions) -> Result<()> {
         token: opts.token.clone(),
         started: Instant::now(),
         last_hit: Arc::new(Mutex::new(None)),
+        clip: Arc::new(Mutex::new(String::new())),
+        vid_tx: None,
     });
 
     let app = Router::new()
         .route("/", get(index))
         .route("/api/status", get(api_status))
         .route("/api/devices", get(api_devices))
+        .route("/api/video", get(api_video))
+        .route("/api/clip", get(api_clip_get).post(api_clip_post))
+        .route("/clip", get(clip_page))
         .with_state(Arc::clone(&state));
 
     let addr: SocketAddr = format!("{}:{}", opts.host, opts.port)
@@ -325,6 +355,94 @@ async fn index(
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
         PAGE,
+    )
+        .into_response()
+}
+
+/// 切采集分辨率：`/api/video?res=1280x720`（`auto` = 回到最高档）。
+///
+/// 真正重开采集卡的是核心服务，网页只是发一条命令。
+async fn api_video(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
+    if !authorized(&st, &q, &h) {
+        return deny();
+    }
+    let res = q
+        .get("res")
+        .cloned()
+        .unwrap_or_else(|| "auto".to_string());
+    let want = match res.as_str() {
+        "" | "auto" => None,
+        s => crate::video::parse_size(s),
+    };
+    // 核心服务内嵌：直接投给采集监督线程；否则发 JSON 命令回去
+    let ok = match &st.vid_tx {
+        Some(tx) => tx.send(want).is_ok(),
+        None => st.service.set_video_res(&res),
+    };
+    let body = json!({ "ok": ok, "res": res }).to_string();
+    (
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+/// 取中转槽里的剪贴板文本。
+async fn api_clip_get(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
+    if !authorized(&st, &q, &h) {
+        return deny();
+    }
+    let text = st.clip.lock().map(|g| g.clone()).unwrap_or_default();
+    let body = json!({ "text": text }).to_string();
+    (
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+/// 写入中转槽（被控机在浏览器里点"上传"时调）。
+async fn api_clip_post(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    h: HeaderMap,
+    body: String,
+) -> Response {
+    if !authorized(&st, &q, &h) {
+        return deny();
+    }
+    let len = body.chars().count();
+    if let Ok(mut g) = st.clip.lock() {
+        *g = body;
+    }
+    st.shared.log(format!("剪贴板中转：收到 {len} 个字符"));
+    (
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        json!({ "ok": true, "chars": len }).to_string(),
+    )
+        .into_response()
+}
+
+/// 被控机用的剪贴板中转页（在最简单的环境里也能跑，只有 textarea 和两个按钮）。
+async fn clip_page(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
+    if !authorized(&st, &q, &h) {
+        return deny();
+    }
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        CLIP_PAGE,
     )
         .into_response()
 }
@@ -433,6 +551,73 @@ async fn api_record(
 }
 
 /// 内嵌页面（无构建步骤、不依赖 CDN，离线/内网都能开）。
+/// 被控机用的剪贴板中转页：只有一块 textarea + 三个按钮，任何浏览器都能跑。
+const CLIP_PAGE: &str = r##"<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KVM Card Mini · 剪贴板中转</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; background:#101216; color:#dde3ea;
+         font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+  .bar { display:flex; align-items:center; gap:10px; padding:10px 14px;
+         background:#171a1f; border-bottom:1px solid #2b313a; }
+  .wrap { padding:14px; display:flex; flex-direction:column; gap:10px; }
+  textarea { width:100%; min-height:38vh; box-sizing:border-box; resize:vertical;
+             background:#0b0d10; color:#dde3ea; border:1px solid #2b313a; border-radius:8px;
+             padding:10px; font:13px/1.5 ui-monospace,Menlo,Consolas,monospace; }
+  button { background:#1e2228; color:#dde3ea; border:1px solid #2b313a; border-radius:8px;
+           padding:7px 14px; font-size:13px; cursor:pointer; }
+  button.primary { background:#1d4d3f; border-color:#2f7d64; color:#bfead9; }
+  .tip { color:#7b848f; font-size:12px; }
+  .ok { color:#4cc2a0; }
+  .err { color:#e05a5a; }
+</style></head>
+<body>
+<div class="bar"><b>剪贴板中转</b><span class="tip">在被控机上用，主控那边点「取回被控机剪贴板」</span></div>
+<div class="wrap">
+  <textarea id="ta" placeholder="在被控机上复制文字，然后粘到这里 → 点「上传给主控」"></textarea>
+  <div style="display:flex; gap:8px; flex-wrap:wrap">
+    <button class="primary" id="up">上传给主控</button>
+    <button id="down">取回主控剪贴板</button>
+    <button id="copy">全选并复制</button>
+    <span class="tip" id="msg"></span>
+  </div>
+  <div class="tip">整条链路：被控机浏览器 → 主控的网页服务缓存 → 主控一键写进系统剪贴板。
+  反向只能靠主控「发送到被控机」（HID 逐字打字，只支持 ASCII）。</div>
+</div>
+<script>
+const token = new URLSearchParams(location.search).get('t') || '';
+const q = p => p + (token ? (p.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(token) : '');
+const ta = document.getElementById('ta'), msg = document.getElementById('msg');
+const say = (t, ok) => { msg.textContent = t; msg.className = ok ? 'ok' : 'err'; };
+document.getElementById('up').onclick = async () => {
+  try {
+    const r = await fetch(q('/api/clip'), { method:'POST', headers:{'Content-Type':'text/plain'},
+      body: ta.value });
+    const j = await r.json();
+    say('已上传 ' + j.chars + ' 个字符', true);
+  } catch (e) { say('上传失败：' + e.message, false); }
+};
+document.getElementById('down').onclick = async () => {
+  try {
+    const r = await fetch(q('/api/clip'));
+    const j = await r.json();
+    ta.value = j.text || '';
+    say(ta.value ? '已取回 ' + ta.value.length + ' 个字符' : '中转槽是空的（主控还没放东西进来）', !!ta.value);
+  } catch (e) { say('取回失败：' + e.message, false); }
+};
+document.getElementById('copy').onclick = async () => {
+  ta.select();
+  try {
+    if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(ta.value); }
+    else { document.execCommand('copy'); }
+    say('已复制到本机剪贴板', true);
+  } catch (e) { say('复制失败：' + e.message, false); }
+};
+</script>
+</body></html>"##;
+
 const PAGE: &str = r##"<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -456,6 +641,14 @@ const PAGE: &str = r##"<!doctype html>
            height:42vh; display:flex; align-items:center; justify-content:center;
            color:#767f8a; background:#0b0d10; }
   footer { padding:0 14px 18px; color:#5f6772; font-size:11px; }
+  select { background:#1e2228; color:#dde3ea; border:1px solid #2b313a; border-radius:8px;
+           padding:4px 8px; font-size:12px; }
+  textarea { width:100%; box-sizing:border-box; min-height:70px; resize:vertical;
+             background:#0b0d10; color:#dde3ea; border:1px solid #2b313a; border-radius:8px;
+             padding:8px; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+  button { background:#1e2228; color:#dde3ea; border:1px solid #2b313a; border-radius:8px;
+           padding:5px 12px; font-size:12px; cursor:pointer; }
 </style></head>
 <body>
 <div class="bar">
@@ -463,6 +656,15 @@ const PAGE: &str = r##"<!doctype html>
   <span class="pill" id="profile">—</span>
   <span class="pill" id="ver">v—</span>
   <span class="pill" id="sent">发包 —</span>
+  <select id="res" title="采集分辨率（改完核心服务会重开采集卡）">
+    <option value="auto">分辨率：自动</option>
+    <option value="1920x1080">1920×1080</option>
+    <option value="1280x720">1280×720</option>
+    <option value="1024x768">1024×768</option>
+    <option value="800x600">800×600</option>
+    <option value="640x480">640×480</option>
+  </select>
+  <span class="pill" id="resmsg"></span>
 </div>
 <div class="stage" id="stage">视频通道待接入（WebRTC / MJPEG 下一步实现）</div>
 <div class="wrap">
@@ -478,6 +680,18 @@ const PAGE: &str = r##"<!doctype html>
     <div class="kv"><span>LED</span><b id="s-leds">—</b></div>
   </div>
   <div class="card"><h3>设备</h3><div id="devs" class="kv" style="display:block">—</div></div>
+  <div class="card"><h3>剪贴板中转</h3>
+    <div class="kv" style="display:block; color:#8a9099; font-size:11px; margin-bottom:6px">
+      被控机在自己浏览器打开 <a id="cliplink" href="/clip" target="_blank" style="color:#4cc2a0">/clip</a>，
+      粘贴后点「上传给主控」，主控那边就能一键取回。
+    </div>
+    <textarea id="clip" placeholder="中转内容（主控与被控机之间的公共剪贴板）"></textarea>
+    <div class="row">
+      <button id="clip-up">上传到中转</button>
+      <button id="clip-get">刷新中转内容</button>
+      <button id="clip-copy">复制到本机剪贴板</button>
+    </div>
+  </div>
 </div>
 <footer id="err"></footer>
 <script>
@@ -511,6 +725,45 @@ async function tick() {
     document.getElementById('conn').textContent = '服务断开：' + e.message;
   }
 }
+// —— 采集分辨率 ——
+const resSel = document.getElementById('res'), resMsg = document.getElementById('resmsg');
+resSel.onchange = async () => {
+  resMsg.textContent = '切换中…';
+  try {
+    const j = await api('/api/video?res=' + encodeURIComponent(resSel.value));
+    resMsg.textContent = j.ok ? '已切换，正在重开采集' : '切换失败（核心服务未响应）';
+  } catch (e) { resMsg.textContent = '切换失败：' + e.message; }
+};
+
+// —— 剪贴板中转 ——
+const clipBox = document.getElementById('clip');
+const cliplink = document.getElementById('cliplink');
+cliplink.href = '/clip' + (token ? '?t=' + encodeURIComponent(token) : '');
+async function clipGet() {
+  try {
+    const j = await api('/api/clip');
+    clipBox.value = j.text || '';
+  } catch (e) { clipBox.value = ''; }
+}
+document.getElementById('clip-up').onclick = async () => {
+  try {
+    const r = await fetch('/api/clip' + (token ? '?t=' + encodeURIComponent(token) : ''),
+      { method:'POST', headers:{'Content-Type':'text/plain'}, body: clipBox.value });
+    const j = await r.json();
+    resMsg.textContent = '已上传 ' + j.chars + ' 字';
+  } catch (e) { resMsg.textContent = '上传失败：' + e.message; }
+};
+document.getElementById('clip-get').onclick = clipGet;
+document.getElementById('clip-copy').onclick = async () => {
+  clipBox.select();
+  try {
+    if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(clipBox.value); }
+    else { document.execCommand('copy'); }
+    resMsg.textContent = '已复制到本机剪贴板';
+  } catch (e) { resMsg.textContent = '复制失败：' + e.message; }
+};
+clipGet();
+
 tick(); setInterval(tick, 1000);
 </script>
 </body></html>"##;

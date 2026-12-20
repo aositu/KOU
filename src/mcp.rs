@@ -449,6 +449,22 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "kvm_clip_get",
+            "description": "取回被控机剪贴板：读剪贴板中转槽（被控机需在浏览器打开 /clip 并点过「上传给主控」），返回文本并同时写进本机系统剪贴板。KVM 卡没有数据回传通道，所以这是被控机→主控唯一的通路。",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "kvm_clip_put",
+            "description": "把文本放进剪贴板中转槽，被控机在浏览器 /clip 页面点「取回主控剪贴板」即可粘贴使用（不受 HID 只能打 ASCII 的限制，支持中文/emoji）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "要共享的文本" }
+                },
+                "required": ["text"]
+            }
+        },
+        {
             "name": "kvm_reset",
             "description": "软复位 KVM 卡上的 MCU（等同于重新插拔卡，不影响被控机）。",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
@@ -595,6 +611,39 @@ fn call_tool(srv: &mut Server, name: &str, args: &Value) -> Result<(String, Opti
                 }
                 other => Err(anyhow!("不认识的 action：{other}")),
             }
+        }
+        "kvm_clip_get" => {
+            let cfg = crate::config::Config::load();
+            let url = format!(
+                "http://127.0.0.1:{}/api/clip?t={}",
+                cfg.web_port, cfg.web_token
+            );
+            let body = crate::netinfo::http_request("GET", &url, &cfg.web_token, None)
+                .map_err(|e| anyhow!("{e}（浏览器访问没开？）"))?;
+            let text = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["text"].as_str().map(|s| s.to_string()))
+                .unwrap_or_default();
+            let wrote = !text.is_empty() && crate::clipboard::write(&text);
+            Ok((
+                json!({ "text": text, "chars": text.chars().count(), "wrote_system_clipboard": wrote })
+                    .to_string(),
+                None,
+            ))
+        }
+        "kvm_clip_put" => {
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("缺少 text 参数"))?;
+            let cfg = crate::config::Config::load();
+            let url = format!(
+                "http://127.0.0.1:{}/api/clip?t={}",
+                cfg.web_port, cfg.web_token
+            );
+            crate::netinfo::http_request("POST", &url, &cfg.web_token, Some(text))
+                .map_err(|e| anyhow!("{e}（浏览器访问没开？）"))?;
+            Ok((json!({ "ok": true, "chars": text.chars().count() }).to_string(), None))
         }
         "kvm_usb_switch" => {
             let target = args
