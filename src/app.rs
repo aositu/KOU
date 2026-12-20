@@ -258,6 +258,8 @@ pub struct App {
     fs_bar_hide_at: Option<std::time::Instant>,
     /// 刚进沉浸模式的时刻：用来在画面底部浮一条"怎么退出"的提示
     immersive_hint_at: Option<std::time::Instant>,
+    /// 上一帧浮层顶栏占的屏幕矩形：鼠标还在这一块里就不收（比算 y 阈值靠谱）
+    fs_bar_rect: Option<egui::Rect>,
     toast: Option<(String, Instant)>,
     /// 侧栏里真正吃键盘的控件（多行输入框 / 可键入的数字框）当前有焦点。
     text_focus: bool,
@@ -354,6 +356,7 @@ impl App {
             fs_bar_shown: false,
             fs_bar_hide_at: None,
             immersive_hint_at: None,
+            fs_bar_rect: None,
             toast: None,
             text_focus: false,
             pasting: Arc::new(AtomicBool::new(false)),
@@ -1736,16 +1739,28 @@ impl App {
     /// 缓冲给到 56px：顶栏本身约 44px 高，指针按在按钮上时不会因为
     /// 刚好越过 44px 边界而闪烁。
     fn fs_bar_wanted(&mut self, ctx: &egui::Context) -> bool {
-        let top = ctx.content_rect().top() + MENU_BAR_INSET;
-        let hover_top = ctx
-            .input(|i| i.pointer.hover_pos())
-            .map(|p| p.y <= top + 56.0)
+        let rect = ctx.content_rect();
+        let top = rect.top() + MENU_BAR_INSET;
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        // 判定范围要按"顶栏实际占的地方"算，不能只算屏幕最上面一条：
+        // 浮层顶栏的按钮行排在 MENU_BAR_INSET 之下（给 macOS 菜单栏让位），
+        // 早先只判 y <= top+56，鼠标挪到按钮下半部分就判成"离开顶部"，
+        // 于是按钮还没点到整条就收起来了。
+        let over_bar = pointer
+            .map(|p| {
+                let in_strip = p.y <= top + 80.0;
+                let in_rect = self.fs_bar_rect.is_some_and(|r| {
+                    let r = r.expand2(egui::vec2(0.0, 12.0));
+                    r.contains(p)
+                });
+                in_strip || in_rect
+            })
             .unwrap_or(false);
         // 下拉菜单打开时必须把顶栏钉住：否则鼠标往下一移到菜单上，
         // 顶栏先判定"鼠标离开顶部"收起，连带把菜单一起带走——三角菜单永远点不中。
         let menu_open = ctx.any_popup_open();
         let now = std::time::Instant::now();
-        let want = if hover_top || menu_open {
+        let want = if over_bar || menu_open {
             self.fs_bar_hide_at = None;
             true
         } else if let Some(at) = self.fs_bar_hide_at {
@@ -1758,14 +1773,18 @@ impl App {
                 false
             }
         } else if self.fs_bar_shown {
-            // 刚离开顶部：再撑 700ms，够鼠标滑到菜单第一项上
-            let at = now + Duration::from_millis(700);
+            // 刚离开顶栏：按配置再撑一会儿（默认 1.2s），够滑回顶栏或滑到下拉菜单上
+            let hold = Duration::from_millis(self.config.fs_bar_hide_ms.clamp(200, 5000));
+            let at = now + hold;
             self.fs_bar_hide_at = Some(at);
-            ctx.request_repaint_after(Duration::from_millis(700));
+            ctx.request_repaint_after(hold);
             true
         } else {
             false
         };
+        if !want {
+            self.fs_bar_rect = None;
+        }
         // 只在状态翻转时记一行：现场排查"顶栏怎么不出来"时最有用
         if want != self.fs_bar_shown {
             self.fs_bar_shown = want;
@@ -1781,24 +1800,26 @@ impl App {
         // 用户看到的就是"按钮被切掉半个"。所以浮层从屏幕顶端铺满宽度画，但顶部留
         // MENU_BAR_INSET 的同色留白当作让位区（菜单栏下来正好压在这段空白上），
         // 按钮行排在留白之下，视觉上像一条从顶部滑下来的面板。
-        egui::Area::new(egui::Id::new("fs-toolbar"))
+        let area = egui::Area::new(egui::Id::new("fs-toolbar"))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.left_top())
             .show(ctx, |ui| {
                 ui.set_width(rect.width());
                 self.toolbar(ui, window, true);
             });
+        self.fs_bar_rect = Some(area.response.rect);
     }
 
     fn floating_rs_bar(&mut self, ctx: &egui::Context, window: &Window) {
         let rect = ctx.content_rect();
-        egui::Area::new(egui::Id::new("fs-rsbar"))
+        let area = egui::Area::new(egui::Id::new("fs-rsbar"))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.left_top())
             .show(ctx, |ui| {
                 ui.set_width(rect.width());
                 self.rs_bar(ui, window, true);
             });
+        self.fs_bar_rect = Some(area.response.rect);
     }
 
     /// 全屏时顶栏常显 / 自动隐藏的开关（快捷键 Cmd/Ctrl+Shift+T）。
@@ -2873,6 +2894,23 @@ impl App {
             self.save_config();
         }
         ui.checkbox(&mut self.stretch, "视频拉伸铺满（不等比）");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("浮层顶栏停留").size(11.0).color(pal().dim));
+            let mut ms = self.config.fs_bar_hide_ms;
+            if ui
+                .add(
+                    egui::DragValue::new(&mut ms)
+                        .speed(50.0)
+                        .range(200..=5000)
+                        .suffix(" ms"),
+                )
+                .on_hover_text("全屏时鼠标离开顶部后，顶栏还停留多久（嫌收太快就调大）")
+                .changed()
+            {
+                self.config.fs_bar_hide_ms = ms.clamp(200, 5000);
+                self.save_config();
+            }
+        });
 
         // 采集分辨率：采集卡最高 1920x1080（没有 4K）。被控机分辨率低时选 720p
         // 能省一半带宽与解码开销；改完由持卡的一方重开采集。

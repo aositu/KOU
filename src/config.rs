@@ -48,6 +48,8 @@ pub struct Config {
     /// 默认 false：全屏把顶栏让给画面，鼠标移到屏幕顶部边缘才浮出来
     /// （带外管理最常做的事就是"看画面"，顶栏一直占着反而挡内容）。
     pub fs_pin_bar: bool,
+    /// 全屏浮层顶栏在鼠标离开后还撑多久（毫秒），嫌收得太快就调大
+    pub fs_bar_hide_ms: u64,
     /// 是否开启浏览器访问（由核心服务监听，关掉桌面窗口也照旧可用）。
     pub web_enabled: bool,
     /// 浏览器访问端口。
@@ -114,6 +116,7 @@ impl Default for Config {
             key_hold_ms: 40,
             show_side: true,
             fs_pin_bar: false,
+            fs_bar_hide_ms: 1200,
             web_enabled: false,
             web_port: 7788,
             web_token: String::new(),
@@ -243,6 +246,7 @@ impl Config {
         if !matches!(self.ui_mode.as_str(), "sidebar" | "toolbar") {
             self.ui_mode = "sidebar".into();
         }
+        self.fs_bar_hide_ms = self.fs_bar_hide_ms.clamp(200, 5000);
         if !matches!(self.theme.as_str(), "auto" | "dark" | "light") {
             self.theme = "auto".into();
         }
