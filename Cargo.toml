@@ -26,6 +26,7 @@ serde_json = "1.0.157"
 cpal = "0.18.2"
 rfd = "0.18.0"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+base64 = "0.22"
 
 [profile.release]
 opt-level = 3

@@ -152,6 +152,14 @@ pub struct App {
 
     // —— 界面 ——
     clipboard: String,
+    // —— 被控机能力面板（B 档） ——
+    show_chat: bool,
+    show_term: bool,
+    show_files: bool,
+    chat_input: String,
+    shell_input: String,
+    file_local: String,
+    file_remote: String,
     rgb: [u8; 3],
     show_log: bool,
     fullscreen: bool,
@@ -239,6 +247,13 @@ impl App {
             next_audio_try: None,
             last_rec_state: String::new(),
             clipboard: String::new(),
+            show_chat: false,
+            show_term: false,
+            show_files: false,
+            chat_input: String::new(),
+            shell_input: String::new(),
+            file_local: String::new(),
+            file_remote: String::new(),
             rgb: [0x20, 0xC0, 0x80],
             show_log: false,
             fullscreen: false,
@@ -1423,6 +1438,7 @@ impl App {
             self.side_panel(ui, window);
         }
         self.video_panel(ui);
+        self.agent_windows(ui.ctx());
 
         // 破坏性动作的二次确认
         if let Some(c) = self.pending_confirm {
@@ -1657,6 +1673,7 @@ impl App {
                 ui.menu_button("键盘 ▾", |ui| self.menu_keyboard(ui, window));
                 ui.menu_button("剪贴板 ▾", |ui| self.menu_clip(ui));
                 ui.menu_button("USB ▾", |ui| self.menu_usb(ui));
+                ui.menu_button("被控机 ▾", |ui| self.menu_target(ui));
                 ui.menu_button("笔记 ▾", |ui| self.menu_notes(ui));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1941,6 +1958,292 @@ impl App {
         let danger = egui::Button::new(RichText::new("重置 MCU").color(BAD));
         if ui.add_enabled(connected, danger).clicked() {
             self.reset_mcu();
+        }
+    }
+
+    /// 「被控机」下拉：信息 / 阻止输入 / 聊天 / 终端 / 文件
+    fn menu_target(&mut self, ui: &mut egui::Ui) {
+        let ag = self.shared.agent_info();
+        let peers = ag.as_ref().map(|a| a.peers.len()).unwrap_or(0);
+        let ready = peers > 0;
+        if ui
+            .add_enabled(ready, egui::Button::new("读取被控机信息"))
+            .on_hover_text("OS / 版本 / 已装输入法 / MAC（顺带诊断中文输入）")
+            .clicked()
+        {
+            if let Some(service) = &self.service {
+                service.agent_more(serde_json::json!({"cmd": "agent", "action": "info"}));
+            }
+        }
+        let blocked = ag.as_ref().map(|a| a.blocked).unwrap_or(false);
+        let mut b = blocked;
+        if ui
+            .add_enabled(ready, egui::Checkbox::new(&mut b, "阻止被控机本机键鼠"))
+            .changed()
+        {
+            if let Some(service) = &self.service {
+                service.agent_more(serde_json::json!({"cmd": "agent", "action": "block", "on": b}));
+            }
+        }
+        ui.separator();
+        if ui.add_enabled(ready, egui::Button::new("聊天…")).clicked() {
+            self.show_chat = true;
+        }
+        if ui.add_enabled(ready, egui::Button::new("终端…")).clicked() {
+            self.show_term = true;
+        }
+        if ui.add_enabled(ready, egui::Button::new("文件传输…")).clicked() {
+            self.show_files = true;
+        }
+        ui.separator();
+        if let Some(a) = ag.as_ref() {
+            if a.chat.last().is_some() {
+                ui.label(RichText::new("最近对话").size(10.0).color(DIM));
+                for c in a.chat.iter().rev().take(3) {
+                    let who = if c.from_target { "被控机" } else { "我" };
+                    ui.label(RichText::new(format!("{who}：{}", c.text)).size(10.0).color(TEXT));
+                }
+            }
+        }
+    }
+
+    /// 聊天 / 终端 / 文件三个面板（都挂在窗口上，不挤占画面）
+    fn agent_windows(&mut self, ctx: &egui::Context) {
+        if !(self.show_chat || self.show_term || self.show_files) {
+            return;
+        }
+        let ag = self.shared.agent_info();
+        let ready = ag.as_ref().map(|a| a.peers.len()).unwrap_or(0) > 0;
+
+        if self.show_chat {
+            let mut open = true;
+            egui::Window::new("聊天")
+                .open(&mut open)
+                .resizable(true)
+                .default_pos([60.0, 110.0])
+                .default_size([420.0, 380.0])
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .min_scrolled_height(150.0)
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            if let Some(a) = ag.as_ref() {
+                                for c in a.chat.iter() {
+                                    let (who, color) = if c.from_target {
+                                        ("被控机", ACCENT)
+                                    } else {
+                                        ("我", TEXT)
+                                    };
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(format!("{who}：")).size(11.0).color(color).strong());
+                                        ui.label(RichText::new(&c.text).size(11.0).color(TEXT));
+                                    });
+                                }
+                            }
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let hint = "输入消息，回车发送（被控机终端窗口会打印出来）";
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.chat_input)
+                                .hint_text(hint)
+                                .desired_width(300.0),
+                        );
+                        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (ui.button("发送").clicked() || enter) && !self.chat_input.trim().is_empty() {
+                            let text = self.chat_input.trim().to_string();
+                            if let Some(service) = &self.service {
+                                service.agent_more(serde_json::json!({"cmd": "agent", "action": "chat", "text": text}));
+                            }
+                            self.chat_input.clear();
+                            if enter {
+                                edit.request_focus();
+                            }
+                        }
+                    });
+                });
+            self.show_chat = open;
+        }
+
+        if self.show_term {
+            let mut open = true;
+            egui::Window::new("终端（被控机）")
+                .open(&mut open)
+                .resizable(true)
+                .default_pos([430.0, 90.0])
+                .default_size([620.0, 420.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("在被控机上执行命令").size(11.0).color(DIM));
+                        if ui.small_button("清空").clicked() {
+                            if let Some(service) = &self.service {
+                                service.agent_more(serde_json::json!({"cmd": "agent", "action": "shell_clear"}));
+                            }
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .min_scrolled_height(200.0)
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            let lines = ag.as_ref().map(|a| a.shell.clone()).unwrap_or_default();
+                            if lines.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "（空）被控机 agent 需要加 --allow-shell 启动才允许执行命令",
+                                    )
+                                    .size(10.5)
+                                    .color(DIM),
+                                );
+                            }
+                            for l in lines.iter() {
+                                let color = if l.starts_with('>') {
+                                    ACCENT
+                                } else if l.starts_with('！') || l.starts_with("— ") {
+                                    WARN
+                                } else {
+                                    TEXT
+                                };
+                                ui.label(
+                                    RichText::new(l).size(11.0).color(color).monospace(),
+                                );
+                            }
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.shell_input)
+                                .hint_text("例如 ipconfig / dir / systeminfo（回车执行）")
+                                .desired_width(460.0)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (ui.add_enabled(ready, egui::Button::new("执行")).clicked() || enter)
+                            && !self.shell_input.trim().is_empty()
+                        {
+                            let cmd = self.shell_input.trim().to_string();
+                            if let Some(service) = &self.service {
+                                service.agent_more(serde_json::json!({"cmd": "agent", "action": "shell", "cmdline": cmd}));
+                            }
+                            self.shell_input.clear();
+                            if enter {
+                                edit.request_focus();
+                            }
+                        }
+                    });
+                });
+            self.show_term = open;
+        }
+
+        if self.show_files {
+            let mut open = true;
+            egui::Window::new("文件传输")
+                .open(&mut open)
+                .resizable(true)
+                .default_pos([60.0, 480.0])
+                .default_size([560.0, 300.0])
+                .show(ctx, |ui| {
+                    ui.label(RichText::new("主控 → 被控机").size(11.0).color(TEXT).strong());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.file_local)
+                                .hint_text("本机文件绝对路径")
+                                .desired_width(300.0),
+                        );
+                        if ui.small_button("选择…").clicked() {
+                            if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                self.file_local = p.to_string_lossy().to_string();
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.file_remote)
+                                .hint_text("被控机落盘路径（留空 → Downloads）")
+                                .desired_width(300.0),
+                        );
+                        if ui.add_enabled(ready, egui::Button::new("发送")).clicked() {
+                            let path = self.file_local.trim().to_string();
+                            if path.is_empty() {
+                                self.toast("先选一个本机文件", WARN);
+                            } else {
+                                match std::fs::read(&path) {
+                                    Ok(bytes) => {
+                                        use base64::Engine;
+                                        let name = self.file_remote.trim().to_string();
+                                        let name = if name.is_empty() {
+                                            std::path::Path::new(&path)
+                                                .file_name()
+                                                .map(|s| s.to_string_lossy().to_string())
+                                                .unwrap_or_else(|| "file".into())
+                                        } else {
+                                            name
+                                        };
+                                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                        if let Some(service) = &self.service {
+                                            service.agent_more(serde_json::json!({
+                                                "cmd": "agent", "action": "file_put",
+                                                "name": name, "data": b64
+                                            }));
+                                        }
+                                        self.toast(format!("正在发送 {}（{} KB）", name, bytes.len() / 1024), ACCENT);
+                                    }
+                                    Err(e) => self.toast(format!("读不到文件：{e}"), WARN),
+                                }
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.label(RichText::new("被控机 → 主控").size(11.0).color(TEXT).strong());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.file_remote)
+                                .hint_text("被控机上的文件绝对路径（如 C:\\Users\\me\\a.txt）")
+                                .desired_width(300.0),
+                        );
+                        if ui.add_enabled(ready, egui::Button::new("取回")).clicked() {
+                            let name = self.file_remote.trim().to_string();
+                            if name.is_empty() {
+                                self.toast("先填被控机上的文件路径", WARN);
+                            } else {
+                                if let Some(service) = &self.service {
+                                    service.agent_more(serde_json::json!({"cmd": "agent", "action": "file_get", "name": name}));
+                                }
+                                self.toast("已请求取回，收齐后点「保存到下载」", ACCENT);
+                            }
+                        }
+                    });
+                    if let Some((name, bytes)) = ag.as_ref().and_then(|a| a.file.clone()) {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("已收齐：{name}（{} KB）", bytes / 1024))
+                                    .size(10.5)
+                                    .color(ACCENT),
+                            );
+                            if ui.small_button("保存到下载").clicked() {
+                                let dir = std::env::var("HOME")
+                                    .ok()
+                                    .map(|h| format!("{h}/Downloads"))
+                                    .unwrap_or_else(|| ".".into());
+                                if let Some(service) = &self.service {
+                                    service.agent_more(serde_json::json!({
+                                        "cmd": "agent", "action": "file_take", "dir": dir
+                                    }));
+                                }
+                                self.toast("已保存到 ~/Downloads", ACCENT);
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.label(
+                        RichText::new("被控机 agent 需要加 --allow-fs 启动才允许收发文件")
+                            .size(10.0)
+                            .color(DIM),
+                    );
+                });
+            self.show_files = open;
         }
     }
 
@@ -2479,6 +2782,60 @@ impl App {
         let mut off = self.config.audio_offset_ms as f32;
         if Self::slider_line(ui, "音画偏移（正=声音更晚）", &mut off, -300.0..=300.0, " ms", 0) {
             self.config.audio_offset_ms = off.round() as i32;
+        }
+
+        Self::section(ui, "被控机能力");
+        {
+            let ag = self.shared.agent_info();
+            let peers = ag.as_ref().map(|a| a.peers.len()).unwrap_or(0);
+            let ready = peers > 0;
+            let info = ag.as_ref().map(|a| a.target.clone()).unwrap_or_default();
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(ready, egui::Button::new("读取信息").small())
+                    .on_hover_text("问被控机要 OS / 版本 / 输入法 / MAC，顺便诊断敲不出中文的问题")
+                    .clicked()
+                {
+                    if let Some(service) = &self.service {
+                        service.agent_more(serde_json::json!({"cmd": "agent", "action": "info"}));
+                    }
+                }
+                let blocked = ag.as_ref().map(|a| a.blocked).unwrap_or(false);
+                let mut b = blocked;
+                if ui
+                    .add_enabled(ready, egui::Checkbox::new(&mut b, RichText::new("阻止本机键鼠").size(11.0)))
+                    .on_hover_text("让被控机自己的键盘鼠标失效，只有 KOU 能操作（需要被控机是 Windows 且 agent 有管理员权限）")
+                    .changed()
+                {
+                    if let Some(service) = &self.service {
+                        service.agent_more(serde_json::json!({"cmd": "agent", "action": "block", "on": b}));
+                    }
+                }
+            });
+            if !info.is_empty() {
+                for (k, v) in info.iter().take(7) {
+                    if v.trim().is_empty() {
+                        continue;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{k} ")).size(10.0).color(DIM));
+                        ui.label(RichText::new(v).size(10.5).color(TEXT));
+                    });
+                }
+            } else if ready {
+                ui.label(RichText::new("点「读取信息」问一下被控机").size(10.0).color(DIM));
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(ready, egui::Button::new("聊天…").small()).clicked() {
+                    self.show_chat = true;
+                }
+                if ui.add_enabled(ready, egui::Button::new("终端…").small()).clicked() {
+                    self.show_term = true;
+                }
+                if ui.add_enabled(ready, egui::Button::new("文件…").small()).clicked() {
+                    self.show_files = true;
+                }
+            });
         }
 
         Self::section(ui, "剪贴板");

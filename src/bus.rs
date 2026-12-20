@@ -240,6 +240,13 @@ fn agent_snapshot(hub: &Hub) -> Value {
         "auto_sync": a.auto_sync,
         "last_from_target": a.last_from_target,
         "error": a.error,
+        "blocked": hub.agent.blocked(),
+        "target": hub.agent.target_info(),
+        "chat": hub.agent.chat_log().iter().map(|(from, t, at)| json!({
+            "from_target": from, "text": t, "at": format!("{:.1}", at)
+        })).collect::<Vec<_>>(),
+        "shell": hub.agent.shell_lines(),
+        "file": hub.agent.peek_file(),
         "peers": a.peers.iter().map(|p| json!({
             "name": p.name, "os": p.os, "addr": p.addr,
             "clips_in": p.clips_in, "clips_out": p.clips_out,
@@ -677,6 +684,62 @@ fn handle_client(stream: UnixStream, hub: Arc<Hub>) {
                         let on = v["on"].as_bool().unwrap_or(true);
                         hub.agent.set_auto_sync(on);
                         json!({"ok": true, "auto_sync": on})
+                    }
+                    "info" => json!({"ok": hub.agent.request_info() > 0}),
+                    "block" => {
+                        let on = v["on"].as_bool().unwrap_or(false);
+                        json!({"ok": hub.agent.set_block(on) > 0, "blocked": on})
+                    }
+                    "chat" => {
+                        let text = v["text"].as_str().unwrap_or("");
+                        let n = hub.agent.send_chat(text);
+                        json!({"ok": n > 0, "peers": n})
+                    }
+                    "shell" => {
+                        let cmdline = v["cmdline"].as_str().unwrap_or("");
+                        let n = hub.agent.run_shell(cmdline);
+                        json!({"ok": n > 0, "peers": n})
+                    }
+                    "shell_clear" => {
+                        hub.agent.clear_shell();
+                        json!({"ok": true})
+                    }
+                    "file_put" => {
+                        // GUI/网页把本地文件读成 base64 传进来，这里转字节再分片
+                        use base64::Engine;
+                        let name = v["name"].as_str().unwrap_or("file");
+                        let data = v["data"].as_str().and_then(|d| {
+                            base64::engine::general_purpose::STANDARD.decode(d).ok()
+                        });
+                        match data {
+                            Some(bytes) => {
+                                let n = hub.agent.push_file(name, &bytes);
+                                json!({"ok": n > 0, "bytes": bytes.len(), "peers": n})
+                            }
+                            None => json!({"ok": false, "error": "文件内容解码失败"}),
+                        }
+                    }
+                    "file_get" => {
+                        let name = v["name"].as_str().unwrap_or("");
+                        let n = hub.agent.request_file(name);
+                        json!({"ok": n > 0, "peers": n})
+                    }
+                    "file_take" => {
+                        let dir = v["dir"].as_str().unwrap_or("").to_string();
+                        match hub.agent.take_file() {
+                            Some((name, bytes)) => {
+                                let got = bytes.len();
+                                let saved = if dir.is_empty() {
+                                    None
+                                } else {
+                                    let p = std::path::Path::new(&dir).join(&name);
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    std::fs::write(&p, &bytes).ok().map(|_| p.to_string_lossy().to_string())
+                                };
+                                json!({"ok": true, "name": name, "bytes": got, "saved": saved})
+                            }
+                            None => json!({"ok": false, "error": "还没有收齐的文件"}),
+                        }
                     }
                     other => json!({"ok": false, "error": format!("不认识的 agent action：{other}")}),
                 };
@@ -1197,6 +1260,11 @@ impl BusClient {
         let _ = self.request(v);
     }
 
+    /// 被控机能力：info / block / chat / shell / file_put / file_get / file_take
+    pub fn agent_more(&self, v: serde_json::Value) {
+        let _ = self.request(v);
+    }
+
     pub fn request_status(&self) {
         let _ = self.request(json!({"cmd": "status"}));
     }
@@ -1280,6 +1348,47 @@ fn apply_status(shared: &Shared, v: &Value) {
             auto_sync: a["auto_sync"].as_bool().unwrap_or(true),
             last_from_target: a["last_from_target"].as_str().unwrap_or("").to_string(),
             error: a["error"].as_str().map(|s| s.to_string()),
+            blocked: a["blocked"].as_bool().unwrap_or(false),
+            target: a["target"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| {
+                            let val = match v {
+                                serde_json::Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            (k.clone(), val)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            chat: a["chat"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|c| crate::usb::AgentChat {
+                            from_target: c["from_target"].as_bool().unwrap_or(false),
+                            text: c["text"].as_str().unwrap_or("").to_string(),
+                            at: c["at"].as_str().unwrap_or("").to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            shell: a["shell"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|l| l.as_str().unwrap_or("").to_string())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            file: a["file"].as_object().map(|f| {
+                (
+                    f["name"].as_str().unwrap_or("?").to_string(),
+                    f["bytes"].as_u64().unwrap_or(0),
+                )
+            }),
             peers: a["peers"]
                 .as_array()
                 .map(|arr| {

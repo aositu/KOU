@@ -126,6 +126,14 @@ pub struct AgentPeer {
     pub clips_out: u64,
 }
 
+/// 一条聊天记录。
+#[derive(Clone, Debug, Default)]
+pub struct AgentChat {
+    pub from_target: bool,
+    pub text: String,
+    pub at: String,
+}
+
 /// 被控机 agent 会话状态（核心服务广播）。
 #[derive(Clone, Debug, Default)]
 pub struct AgentState {
@@ -135,6 +143,16 @@ pub struct AgentState {
     pub peers: Vec<AgentPeer>,
     pub last_from_target: String,
     pub error: Option<String>,
+    /// 是否已让被控机屏蔽本机键鼠。
+    pub blocked: bool,
+    /// 被控机自述：OS / 版本 / 输入法 / MAC …
+    pub target: Vec<(String, String)>,
+    /// 聊天记录。
+    pub chat: Vec<AgentChat>,
+    /// 终端输出。
+    pub shell: Vec<String>,
+    /// 最近收齐的文件：(文件名, 字节数)。
+    pub file: Option<(String, u64)>,
 }
 
 pub struct Shared {
@@ -834,6 +852,17 @@ impl Service {
         match self {
             Service::Bus(b) => {
                 b.agent_cmd(action, text, auto);
+                true
+            }
+            Service::Local(_) => false,
+        }
+    }
+
+    /// 被控机能力（信息 / 阻止输入 / 聊天 / 终端 / 文件）透传给核心服务。
+    pub fn agent_more(&self, v: serde_json::Value) -> bool {
+        match self {
+            Service::Bus(b) => {
+                b.agent_more(v);
                 true
             }
             Service::Local(_) => false,

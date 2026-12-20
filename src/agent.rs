@@ -13,6 +13,19 @@
 //! 服务端 → 客户端  {"cmd":"ping"}
 //! 客户端 → 服务端  {"ev":"clip","text":"…"}          被控机剪贴板变了
 //! 客户端 → 服务端  {"ev":"pong"}
+//!
+//! 除了剪贴板，这条通道还承载「被控机能力」：
+//! ```text
+//! 服务端 → 客户端  {"cmd":"info"}                        要一份被控机自述
+//! 客户端 → 服务端  {"ev":"info","host":"…","os":"…","ime":"…","mac":"…"}
+//! 服务端 → 客户端  {"cmd":"chat","text":"…"}              文字聊天
+//! 客户端 → 服务端  {"ev":"chat","text":"…"}               被控机回话
+//! 服务端 → 客户端  {"cmd":"block","on":true}              阻止被控机的本机键鼠
+//! 服务端 → 客户端  {"cmd":"shell","id":7,"cmdline":"dir"} 执行命令（需 --allow-shell）
+//! 客户端 → 服务端  {"ev":"shell","id":7,"out":"…","done":false}
+//! 服务端 → 客户端  {"cmd":"file_put","id":3,"name":"…","seq":0,"total":9,"data":"<b64>","last":false}
+//! 服务端 → 客户端  {"cmd":"file_get","id":4,"name":"C:\\x.txt"}
+//! 客户端 → 服务端  {"ev":"file","id":4,"name":"x.txt","seq":0,"data":"<b64>","last":true}
 //! ```
 //!
 //! 客户端程序是同一个 crate 的另一个 bin：`cargo build --release --bin kou-agent`。
@@ -67,6 +80,22 @@ pub struct AgentHub {
     clips_out: AtomicU64,
     /// 上一次推给被控机的内容，用来避免"主控复制 → 推过去 → 被控机回报 → 又推回来"的回环。
     last_pushed: Mutex<String>,
+
+    // —— 被控机能力（B 档） ——
+    /// 被控机自述（OS / 主机名 / 输入法 / MAC …）。
+    target: Mutex<Option<Value>>,
+    /// 聊天记录：(来自被控机?, 文本, 时间)。
+    chat: Mutex<Vec<(bool, String, f64)>>,
+    /// 正在接收的文件分片：id → (文件名, 数据)。
+    file_rx: Mutex<std::collections::HashMap<u64, (String, Vec<u8>)>>,
+    /// 最近收齐的一个文件。
+    last_file: Mutex<Option<(String, Vec<u8>)>>,
+    /// 终端输出（含命令回显与结束标记）。
+    shell_out: Mutex<Vec<String>>,
+    /// 是否已让被控机屏蔽本机输入。
+    blocked: AtomicBool,
+    /// 请求 id。
+    next_id: AtomicU64,
 }
 
 impl AgentHub {
@@ -81,6 +110,13 @@ impl AgentHub {
             clips_in: AtomicU64::new(0),
             clips_out: AtomicU64::new(0),
             last_pushed: Mutex::new(String::new()),
+            target: Mutex::new(None),
+            chat: Mutex::new(Vec::new()),
+            file_rx: Mutex::new(std::collections::HashMap::new()),
+            last_file: Mutex::new(None),
+            shell_out: Mutex::new(Vec::new()),
+            blocked: AtomicBool::new(false),
+            next_id: AtomicU64::new(1),
         })
     }
 
@@ -256,6 +292,84 @@ impl AgentHub {
                     log::info!("被控机剪贴板：收到 {} 字", text.chars().count());
                 }
                 Some("pong") => {}
+                Some("info") => {
+                    let mut v = msg.clone();
+                    if let Some(o) = v.as_object_mut() {
+                        o.remove("ev");
+                    }
+                    if let Ok(mut g) = self.target.lock() {
+                        *g = Some(v);
+                    }
+                    log::info!("被控机自述已更新");
+                }
+                Some("chat") => {
+                    let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if !text.is_empty() {
+                        if let Ok(mut g) = self.chat.lock() {
+                            g.push((true, text.to_string(), now()));
+                            if g.len() > 200 {
+                                g.remove(0);
+                            }
+                        }
+                    }
+                }
+                Some("file") => {
+                    let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let name = msg
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    let last = msg.get("last").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let data = msg
+                        .get("data")
+                        .and_then(|v| v.as_str())
+                        .and_then(|d| {
+                            use base64::Engine;
+                            base64::engine::general_purpose::STANDARD.decode(d).ok()
+                        })
+                        .unwrap_or_default();
+                    let mut done_payload = None;
+                    if let Ok(mut g) = self.file_rx.lock() {
+                        let slot = g.entry(id).or_insert_with(|| (name.clone(), Vec::new()));
+                        slot.1.extend_from_slice(&data);
+                        if last {
+                            done_payload = g.remove(&id);
+                        }
+                    }
+                    if let Some(p) = done_payload {
+                        log::info!("收到被控机文件 {}（{} 字节）", p.0, p.1.len());
+                        if let Ok(mut g) = self.last_file.lock() {
+                            *g = Some(p);
+                        }
+                    }
+                }
+                Some("file_ack") => {
+                    let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                    let bytes = msg.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if let Ok(mut g) = self.shell_out.lock() {
+                        g.push(format!("文件已送达 {name}（{bytes} 字节）"));
+                    }
+                }
+                Some("shell") => {
+                    let out = msg.get("out").and_then(|v| v.as_str()).unwrap_or("");
+                    let done = msg.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let err = msg.get("err").and_then(|v| v.as_str());
+                    if let Ok(mut g) = self.shell_out.lock() {
+                        if let Some(e) = err {
+                            g.push(format!("！{e}"));
+                        } else if !out.is_empty() {
+                            g.push(out.trim_end().to_string());
+                        }
+                        if done {
+                            g.push("— 结束 —".into());
+                        }
+                        if g.len() > 2000 {
+                            let cut = g.len() - 2000;
+                            g.drain(0..cut);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -296,6 +410,117 @@ impl AgentHub {
             self.clips_out.fetch_add(1, Ordering::Relaxed);
         }
         n
+    }
+
+    /// 给所有 peer 广播一条命令，返回入队台数。
+    fn send_all(&self, msg: String) -> usize {
+        let mut n = 0;
+        if let Ok(g) = self.peers.lock() {
+            for p in g.iter() {
+                if p.tx.send(msg.clone()).is_ok() {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    pub fn request_info(&self) -> usize {
+        self.send_all(json!({"cmd": "info"}).to_string())
+    }
+
+    pub fn target_info(&self) -> Option<Value> {
+        self.target.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_block(&self, on: bool) -> usize {
+        self.blocked.store(on, Ordering::Relaxed);
+        self.send_all(json!({"cmd": "block", "on": on}).to_string())
+    }
+
+    pub fn blocked(&self) -> bool {
+        self.blocked.load(Ordering::Relaxed)
+    }
+
+    pub fn send_chat(&self, text: &str) -> usize {
+        if text.trim().is_empty() {
+            return 0;
+        }
+        if let Ok(mut g) = self.chat.lock() {
+            g.push((false, text.to_string(), now()));
+            if g.len() > 200 {
+                g.remove(0);
+            }
+        }
+        self.send_all(json!({"cmd": "chat", "text": text}).to_string())
+    }
+
+    pub fn chat_log(&self) -> Vec<(bool, String, f64)> {
+        self.chat.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn run_shell(&self, cmdline: &str) -> usize {
+        if cmdline.trim().is_empty() {
+            return 0;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut g) = self.shell_out.lock() {
+            g.push(format!("> {cmdline}"));
+        }
+        self.send_all(json!({"cmd": "shell", "id": id, "cmdline": cmdline}).to_string())
+    }
+
+    pub fn shell_lines(&self) -> Vec<String> {
+        self.shell_out.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn clear_shell(&self) {
+        if let Ok(mut g) = self.shell_out.lock() {
+            g.clear();
+        }
+    }
+
+    /// 把文件分片推给被控机（32 KB 一片，避免单行 JSON 过大）。
+    pub fn push_file(&self, name: &str, data: &[u8]) -> usize {
+        use base64::Engine;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let chunk = 32 * 1024;
+        let total = data.len().div_ceil(chunk).max(1);
+        let mut sent = 0;
+        for (i, part) in data.chunks(chunk).enumerate() {
+            let msg = json!({
+                "cmd": "file_put",
+                "id": id,
+                "name": name,
+                "seq": i,
+                "total": total,
+                "data": base64::engine::general_purpose::STANDARD.encode(part),
+                "last": i + 1 == total,
+            })
+            .to_string();
+            sent += self.send_all(msg);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        log::info!("向被控机发送文件 {name}（{} 字节，{total} 片）", data.len());
+        sent
+    }
+
+    pub fn request_file(&self, name: &str) -> usize {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.send_all(json!({"cmd": "file_get", "id": id, "name": name}).to_string())
+    }
+
+    /// 看一眼最近收齐的文件（不取走），给 UI 显示名字和大小。
+    pub fn peek_file(&self) -> Option<Value> {
+        self.last_file.lock().ok().and_then(|g| {
+            g.as_ref()
+                .map(|(n, b)| json!({"name": n, "bytes": b.len()}))
+        })
+    }
+
+    /// 取走最近收齐的文件（取走即清空）。
+    pub fn take_file(&self) -> Option<(String, Vec<u8>)> {
+        self.last_file.lock().ok().and_then(|mut g| g.take())
     }
 
     /// 主控剪贴板自动同步：轮询系统剪贴板，变化就推给被控机。
