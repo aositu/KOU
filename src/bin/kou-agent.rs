@@ -618,6 +618,7 @@ fn write_incoming(_id: u64, name: &str, bytes: &[u8]) -> Result<String, String> 
 #[cfg(windows)]
 fn type_unicode(text: &str, enter: bool) -> Result<(), String> {
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct KeybdInput {
         w_vk: u16,
         w_scan: u16,
@@ -626,6 +627,7 @@ fn type_unicode(text: &str, enter: bool) -> Result<(), String> {
         dw_extra_info: usize,
     }
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct MouseInput {
         dx: i32,
         dy: i32,

@@ -1770,8 +1770,14 @@ impl App {
                     {
                         self.toggle_fullscreen(window);
                     }
-                    if ui.button("设置").on_hover_text("打开右侧全部设置").clicked() {
-                        self.config.show_side = true;
+                    let side_on = self.config.show_side;
+                    let set_label = if side_on { "设置 ✓" } else { "设置" };
+                    if ui
+                        .button(set_label)
+                        .on_hover_text("显示 / 隐藏右侧全部设置（再点一次收起）")
+                        .clicked()
+                    {
+                        self.config.show_side = !side_on;
                         self.save_config();
                     }
                     let mut hud = self.config.hud;
@@ -2639,6 +2645,23 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(12, 2)),
             )
             .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("设置").size(12.0).color(TEXT).strong());
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("收起侧栏（⌘B 也可以）")
+                                .clicked()
+                            {
+                                self.config.show_side = false;
+                                self.save_config();
+                            }
+                        },
+                    );
+                });
+                ui.separator();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {

@@ -35,8 +35,8 @@ pub struct Recorder {
 impl Recorder {
     pub fn start(
         dir: &Path,
-        _width: u32,
-        _height: u32,
+        _width: usize,
+        _height: usize,
         _fps: u32,
         _mbps: u32,
         _with_audio: bool,
