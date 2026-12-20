@@ -58,6 +58,32 @@ pub struct Config {
     pub web_allow_lan: bool,
     /// 窗口外框位置与大小 [x, y, w, h]。
     pub window: Option<[i32; 4]>,
+
+    // —— 输入手感（RustDesk 同类项）——
+    /// 指针灵敏度倍数（相对模式）。
+    pub pointer_gain: f32,
+    /// 交换鼠标左右键。
+    pub swap_lr: bool,
+    /// 反转滚轮方向。
+    pub invert_wheel: bool,
+    /// 在画面上画出本机指针（相对模式画准星）。
+    pub show_local_cursor: bool,
+    /// 断开时锁定被控机（发 Win+L）。
+    pub auto_lock: bool,
+    /// 被控机登录密码：加密不做，明文存本地配置，只用于 HID 逐字输入。
+    pub host_password: String,
+
+    // —— 显示 ——
+    /// 缩放方式："fit"（适应窗口）/ "one"（1:1）/ "custom"（自定义百分比）。
+    pub zoom: String,
+    /// 自定义缩放百分比，100 = 1:1。
+    pub zoom_pct: f32,
+    /// 画质 HUD：帧率 / 分辨率 / 丢帧。
+    pub hud: bool,
+    /// 界面形态："sidebar"（现行侧栏）/ "toolbar"（RustDesk 风顶栏菜单）。
+    pub ui_mode: String,
+    /// 会话笔记。
+    pub notes: String,
 }
 
 fn home() -> PathBuf {
@@ -91,6 +117,17 @@ impl Default for Config {
             web_token: String::new(),
             web_allow_lan: false,
             window: None,
+            pointer_gain: 1.0,
+            swap_lr: false,
+            invert_wheel: false,
+            show_local_cursor: true,
+            auto_lock: false,
+            host_password: String::new(),
+            zoom: "fit".into(),
+            zoom_pct: 100.0,
+            hud: false,
+            ui_mode: "sidebar".into(),
+            notes: String::new(),
         }
     }
 }
@@ -153,6 +190,14 @@ impl Config {
         self.record_fps = if self.record_fps >= 50 { 60 } else { 30 };
         self.record_mbps = self.record_mbps.clamp(4, 40);
         self.key_hold_ms = self.key_hold_ms.clamp(5, 300);
+        self.pointer_gain = self.pointer_gain.clamp(0.3, 3.0);
+        self.zoom_pct = self.zoom_pct.clamp(25.0, 400.0);
+        if !matches!(self.zoom.as_str(), "fit" | "one" | "custom") {
+            self.zoom = "fit".into();
+        }
+        if !matches!(self.ui_mode.as_str(), "sidebar" | "toolbar") {
+            self.ui_mode = "sidebar".into();
+        }
         if self.shot_dir.as_os_str().is_empty() {
             self.shot_dir = Self::default().shot_dir;
         }
