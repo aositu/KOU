@@ -151,6 +151,8 @@ pub struct AgentState {
     pub chat: Vec<AgentChat>,
     /// 终端输出。
     pub shell: Vec<String>,
+    /// 输入法体检 / 修复输出。
+    pub ime: Vec<String>,
     /// 最近收齐的文件：(文件名, 字节数)。
     pub file: Option<(String, u64)>,
 }

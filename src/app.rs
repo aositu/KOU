@@ -1104,6 +1104,19 @@ impl App {
         self.tap_hid_held(hid, modifiers);
     }
 
+    /// 被控机 agent 是否在线（在线就能走 Unicode 直输 / 文件 / 终端 / 体检）。
+    fn agent_online(&self) -> bool {
+        self.shared
+            .agent_info()
+            .map(|a| !a.peers.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// 文本里有没有"HID 敲不出来"的字符（中文、emoji…）。
+    fn needs_unicode(text: &str) -> bool {
+        text.chars().any(|c| !c.is_ascii())
+    }
+
     // ================= RustDesk 同类动作 =================
 
     /// 逐字把 ASCII 文本敲进被控机；`enter` = 末尾补一个回车。
@@ -1115,6 +1128,20 @@ impl App {
             return;
         }
         if self.pasting.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // 中文/emoji 优先交给被控机的 agent 做 Unicode 直输，绕开输入法
+        if Self::needs_unicode(&text) && self.agent_online() {
+            if let Some(service) = &self.service {
+                service.agent_more(serde_json::json!({
+                    "cmd": "agent", "action": "type", "text": text, "enter": enter
+                }));
+            }
+            self.pasting.store(false, Ordering::Relaxed);
+            self.toast(
+                format!("已走 Unicode 直输（{} 字，不需要被控机输入法）", text.chars().count()),
+                ACCENT,
+            );
             return;
         }
         let Some(service) = &self.service else {
@@ -1362,6 +1389,20 @@ impl App {
 
     fn paste(&mut self) {
         if !self.connected() {
+            return;
+        }
+        // 含中文/emoji 且有 agent 直连：走 Unicode 直输，不再被 HID 键码限制
+        let clip_text = self.clipboard.clone();
+        if Self::needs_unicode(&clip_text) && self.agent_online() {
+            if let Some(service) = &self.service {
+                service.agent_more(serde_json::json!({
+                    "cmd": "agent", "action": "type", "text": clip_text
+                }));
+            }
+            self.toast(
+                format!("已走 Unicode 直输（{} 字，不需要被控机输入法）", clip_text.chars().count()),
+                ACCENT,
+            );
             return;
         }
         if self.pasting.swap(true, Ordering::Relaxed) {
@@ -1973,6 +2014,24 @@ impl App {
         {
             if let Some(service) = &self.service {
                 service.agent_more(serde_json::json!({"cmd": "agent", "action": "info"}));
+            }
+        }
+        if ui
+            .add_enabled(ready, egui::Button::new("输入法体检（诊断中文输入）"))
+            .on_hover_text("查键盘布局注册表、ChsIME.exe、ctfmon、已装语言，直接给结论")
+            .clicked()
+        {
+            if let Some(service) = &self.service {
+                service.agent_more(serde_json::json!({"cmd": "agent", "action": "ime_check"}));
+            }
+        }
+        if ui
+            .add_enabled(ready, egui::Button::new("修复中文输入（改注册表）"))
+            .on_hover_text("被控机 agent 需要 --allow-fix；只在程序文件还在、只是布局没注册时才会动注册表")
+            .clicked()
+        {
+            if let Some(service) = &self.service {
+                service.agent_more(serde_json::json!({"cmd": "agent", "action": "ime_fix"}));
             }
         }
         let blocked = ag.as_ref().map(|a| a.blocked).unwrap_or(false);
@@ -2812,6 +2871,38 @@ impl App {
                     }
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(ready, egui::Button::new("输入法体检").small())
+                    .on_hover_text("诊断被控机敲不出中文的原因")
+                    .clicked()
+                {
+                    if let Some(service) = &self.service {
+                        service.agent_more(serde_json::json!({"cmd": "agent", "action": "ime_check"}));
+                    }
+                }
+                if ui
+                    .add_enabled(ready, egui::Button::new("修复").small())
+                    .on_hover_text("需要 agent 以 --allow-fix 启动")
+                    .clicked()
+                {
+                    if let Some(service) = &self.service {
+                        service.agent_more(serde_json::json!({"cmd": "agent", "action": "ime_fix"}));
+                    }
+                }
+            });
+            if let Some(a) = ag.as_ref() {
+                for l in a.ime.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+                    let color = if l.starts_with("结论") {
+                        ACCENT
+                    } else if l.starts_with("修复") {
+                        WARN
+                    } else {
+                        DIM
+                    };
+                    ui.label(RichText::new(l).size(10.0).color(color));
+                }
+            }
             if !info.is_empty() {
                 for (k, v) in info.iter().take(7) {
                     if v.trim().is_empty() {

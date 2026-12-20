@@ -58,6 +58,7 @@ fn main() {
     let quiet = args.iter().any(|a| a == "-q" || a == "--quiet");
     let allow_shell = args.iter().any(|a| a == "--allow-shell");
     let allow_fs = args.iter().any(|a| a == "--allow-fs");
+    let allow_fix = args.iter().any(|a| a == "--allow-fix");
 
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
@@ -66,7 +67,8 @@ fn main() {
              --no-write     只接收并打印，不写本机剪贴板（排查用）\n\
              --once         把本机剪贴板推一次就退出\n\
              --allow-shell  允许主控远程执行命令（默认关闭）\n\
-             --allow-fs     允许主控收发文件（默认关闭）\n",
+             --allow-fs     允许主控收发文件（默认关闭）\n\
+             --allow-fix    允许主控修复本机输入法（改注册表，默认关闭）\n",
             bin = env!("CARGO_PKG_NAME"),
             port = kou::agent::AGENT_PORT
         );
@@ -78,7 +80,7 @@ fn main() {
     }
 
     if once {
-        let _ = run_once(&host, port, &token, &name, no_write, true, quiet, allow_shell, allow_fs);
+        let _ = run_once(&host, port, &token, &name, no_write, true, quiet, allow_shell, allow_fs, allow_fix);
         return;
     }
     // 被控机常比主控先开机，连不上就等，别让用户手工反复敲命令
@@ -86,6 +88,7 @@ fn main() {
     loop {
         let ok = run_once(
             &host, port, &token, &name, no_write, false, quiet && !first, allow_shell, allow_fs,
+            allow_fix,
         );
         first = false;
         if !ok {
@@ -108,6 +111,7 @@ fn run_once(
     quiet: bool,
     allow_shell: bool,
     allow_fs: bool,
+    allow_fix: bool,
 ) -> bool {
     let addr = format!("{host}:{port}");
     let mut stream = match TcpStream::connect(&addr) {
@@ -256,6 +260,29 @@ fn run_once(
             Some("ping") => {
                 send(&writer, json!({"ev": "pong"}));
             }
+            Some("type") => {
+                let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let enter = msg.get("enter").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !text.is_empty() {
+                    let writer = Arc::clone(&writer);
+                    std::thread::spawn(move || match type_unicode(&text, enter) {
+                        Ok(()) => send(&writer, json!({"ev": "type", "ok": true, "chars": text.chars().count()})),
+                        Err(e) => send(&writer, json!({"ev": "type", "ok": false, "err": e})),
+                    });
+                }
+            }
+            Some("ime_check") => {
+                let lines = ime_diag();
+                send(&writer, json!({"ev": "ime", "lines": lines, "fixed": false}));
+            }
+            Some("ime_fix") => {
+                if !allow_fix {
+                    send(&writer, json!({"ev":"ime","lines":["被控机未开启修复权限，请用 --allow-fix 启动 kou-agent"],"fixed":false}));
+                    continue;
+                }
+                let lines = ime_fix();
+                send(&writer, json!({"ev": "ime", "lines": lines, "fixed": true}));
+            }
             Some("info") => {
                 let writer = Arc::clone(&writer);
                 std::thread::spawn(move || {
@@ -263,6 +290,7 @@ fn run_once(
                     if let Some(o) = v.as_object_mut() {
                         o.insert("allow_shell".into(), json!(allow_shell));
                         o.insert("allow_fs".into(), json!(allow_fs));
+                        o.insert("allow_fix".into(), json!(allow_fix));
                     }
                     send(&writer, v);
                 });
@@ -579,4 +607,241 @@ fn write_incoming(_id: u64, name: &str, bytes: &[u8]) -> Result<String, String> 
     }
     std::fs::write(&target, bytes).map_err(|e| format!("写入 {} 失败：{e}", target.display()))?;
     Ok(target.to_string_lossy().to_string())
+}
+
+// ————————————————— 中文输入（不走输入法） —————————————————
+//
+// KVM 卡只能敲 HID 键码，中文必须依赖被控机自己的输入法；精简版 Windows 一旦删掉微软拼音
+// 就彻底打不出中文。这里换个思路：让被控机上的 agent 直接把 Unicode 字符注入到前台窗口，
+// 完全绕开输入法（Windows 用 SendInput + KEYEVENTF_UNICODE）。
+
+#[cfg(windows)]
+fn type_unicode(text: &str, enter: bool) -> Result<(), String> {
+    #[repr(C)]
+    struct KeybdInput {
+        w_vk: u16,
+        w_scan: u16,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+    #[repr(C)]
+    struct MouseInput {
+        dx: i32,
+        dy: i32,
+        mouse_data: u32,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+    #[repr(C)]
+    union InputU {
+        ki: KeybdInput,
+        mi: MouseInput,
+    }
+    #[repr(C)]
+    struct Input {
+        type_: u32,
+        u: InputU,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
+    }
+    const KEYEVENTF_UNICODE: u32 = 0x0004;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const INPUT_KEYBOARD: u32 = 1;
+
+    fn mk(scan: u16, flags: u32) -> Input {
+        Input {
+            type_: INPUT_KEYBOARD,
+            u: InputU {
+                ki: KeybdInput {
+                    w_vk: 0,
+                    w_scan: scan,
+                    dw_flags: flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        }
+    }
+
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    if enter {
+        units.push(0x000D);
+    }
+    // 分批发：一次贴太多字符，某些前台程序（比如浏览器地址栏）会丢
+    for chunk in units.chunks(64) {
+        let mut inputs: Vec<Input> = Vec::with_capacity(chunk.len() * 2);
+        for &u in chunk {
+            inputs.push(mk(u, KEYEVENTF_UNICODE));
+            inputs.push(mk(u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        }
+        let size = std::mem::size_of::<Input>() as i32;
+        let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size) };
+        if sent == 0 {
+            return Err("SendInput 失败（可能被 UIPI/前台窗口权限挡住，试试点一下目标窗口）".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn type_unicode(text: &str, enter: bool) -> Result<(), String> {
+    // macOS 上 osascript keystroke 需要"辅助功能"权限；有权限就能直接敲中文
+    let mut script = format!(
+        "tell application \"System Events\" to keystroke \"{}\"",
+        text.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    if enter {
+        script.push_str("\ntell application \"System Events\" to key code 36");
+    }
+    let out = Command::new("osascript").arg("-e").arg(&script).output();
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "osascript 失败：{}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Err(format!("跑不了 osascript：{e}")),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn type_unicode(text: &str, enter: bool) -> Result<(), String> {
+    let mut t = text.to_string();
+    if enter {
+        t.push('\n');
+    }
+    let out = Command::new("xdotool")
+        .args(["type", "--clearmodifiers", "--delay", "20", "--"])
+        .arg(&t)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!("xdotool 失败：{}", String::from_utf8_lossy(&o.stderr).trim())),
+        Err(e) => Err(format!("没装 xdotool：{e}")),
+    }
+}
+
+// ————————————————— 输入法体检 / 修复 —————————————————
+
+#[cfg(windows)]
+fn ime_diag() -> Vec<String> {
+    let mut lines = Vec::new();
+    let preload = cmd_out("reg", &["query", "HKCU\\Keyboard Layout\\Preload"]);
+    let mut klids: Vec<String> = Vec::new();
+    for line in preload.lines() {
+        if let Some(k) = line.split_whitespace().last() {
+            if k.len() >= 4 && k.chars().all(|c| c.is_ascii_hexdigit()) {
+                klids.push(k.to_ascii_lowercase());
+            }
+        }
+    }
+    lines.push(format!(
+        "键盘布局 Preload：{}",
+        if klids.is_empty() { "（空）".into() } else { klids.join(" ") }
+    ));
+    let has_cn = klids.iter().any(|k| k.ends_with("0804") || k.starts_with("e0"));
+    let has_pinyin = klids.iter().any(|k| k == "e0080404" || k.ends_with("0804"));
+    lines.push(format!(
+        "中文键盘布局：{}",
+        if has_cn { "有" } else { "没有" }
+    ));
+
+    let chsime = "C:\\Windows\\System32\\InputMethod\\CHS\\ChsIME.exe";
+    let has_file = std::path::Path::new(chsime).exists();
+    lines.push(format!("微软拼音程序 ChsIME.exe：{}", if has_file { "在" } else { "缺失" }));
+
+    let ctf = cmd_out("cmd", &["/C", "tasklist /FI \"IMAGENAME eq ctfmon.exe\" /NH"]);
+    let ctf_on = ctf.to_lowercase().contains("ctfmon");
+    lines.push(format!("ctfmon 输入法框架进程：{}", if ctf_on { "在跑" } else { "没跑" }));
+
+    let lang = cmd_out(
+        "powershell",
+        &["-NoProfile", "-Command", "(Get-WinUserLanguageList).LanguageTag -join ','"],
+    );
+    let lang = lang.trim();
+    lines.push(format!(
+        "已装语言：{}",
+        if lang.is_empty() { "（读不到）" } else { lang }
+    ));
+
+    // 结论
+    let verdict = if !has_file {
+        "结论：微软拼音的程序文件被精简掉了 → 键盘布局怎么修都没用，只能装第三方输入法，或让主控走「Unicode 直输」（本 agent 已支持，不需要输入法）".to_string()
+    } else if !has_cn || !has_pinyin {
+        "结论：程序文件在，但键盘布局没注册 → 可以一键修复（写 Preload + 启动 ctfmon）".to_string()
+    } else if !ctf_on {
+        "结论：布局和文件都在，但 ctfmon 没跑 → 启动它即可".to_string()
+    } else {
+        "结论：被控机输入法环境看起来是完整的，敲不出中文要查前台程序的输入法状态（Win+空格 切一下）".to_string()
+    };
+    lines.push(verdict);
+    lines
+}
+
+#[cfg(windows)]
+fn ime_fix() -> Vec<String> {
+    let mut lines = ime_diag();
+    let chsime = "C:\\Windows\\System32\\InputMethod\\CHS\\ChsIME.exe";
+    if !std::path::Path::new(chsime).exists() {
+        lines.push("修复：程序文件缺失，不做注册表修补（会把输入法切成一个不存在的项）".into());
+        lines.push("修复：可试 DISM /Online /Add-Capability /CapabilityName:Language.IME.Pinyin~~~zh-CN~0.0.1.0（需联网或 ISO 源）".into());
+        return lines;
+    }
+    // 找出空闲槽位，写入 00000804
+    let preload = cmd_out("reg", &["query", "HKCU\\Keyboard Layout\\Preload"]);
+    let mut used: Vec<u32> = Vec::new();
+    for line in preload.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() >= 3 {
+            if let (Ok(k), Some(_)) = (f[1].parse::<u32>(), f.get(2)) {
+                used.push(k);
+            }
+        }
+    }
+    let mut slot = 1u32;
+    while used.contains(&slot) {
+        slot += 1;
+    }
+    let add = cmd_out(
+        "reg",
+        &[
+            "add",
+            "HKCU\\Keyboard Layout\\Preload",
+            "/v",
+            &slot.to_string(),
+            "/t",
+            "REG_SZ",
+            "/d",
+            "00000804",
+            "/f",
+        ],
+    );
+    if add.to_lowercase().contains("error") || add.contains("错误") {
+        lines.push(format!("修复：写注册表失败 → {}", add.trim()));
+    } else {
+        lines.push(format!("修复：已在 Preload 槽位 {slot} 写入 00000804（中文-美式键盘）"));
+    }
+    let _ = cmd_out("cmd", &["/C", "start \"\" ctfmon.exe"]);
+    std::thread::sleep(Duration::from_millis(600));
+    lines.push("修复：已尝试启动 ctfmon.exe".into());
+    lines.push("下一步：在被控机上按 Win+空格 切到「中文(简体，中国)」，或注销重登让布局生效".into());
+    lines
+}
+
+#[cfg(not(windows))]
+fn ime_diag() -> Vec<String> {
+    vec![
+        format!("已装输入法：{}", ime_list()),
+        "结论：输入法体检只对 Windows 有意义；非 Windows 请让主控用「Unicode 直输」".into(),
+    ]
+}
+
+#[cfg(not(windows))]
+fn ime_fix() -> Vec<String> {
+    vec!["该平台不支持自动修复输入法".into()]
 }

@@ -246,6 +246,7 @@ fn agent_snapshot(hub: &Hub) -> Value {
             "from_target": from, "text": t, "at": format!("{:.1}", at)
         })).collect::<Vec<_>>(),
         "shell": hub.agent.shell_lines(),
+        "ime": hub.agent.ime_lines(),
         "file": hub.agent.peek_file(),
         "peers": a.peers.iter().map(|p| json!({
             "name": p.name, "os": p.os, "addr": p.addr,
@@ -686,6 +687,14 @@ fn handle_client(stream: UnixStream, hub: Arc<Hub>) {
                         json!({"ok": true, "auto_sync": on})
                     }
                     "info" => json!({"ok": hub.agent.request_info() > 0}),
+                    "type" => {
+                        let text = v["text"].as_str().unwrap_or("");
+                        let enter = v["enter"].as_bool().unwrap_or(false);
+                        let n = hub.agent.type_text(text, enter);
+                        json!({"ok": n > 0, "chars": text.chars().count()})
+                    }
+                    "ime_check" => json!({"ok": hub.agent.ime_check() > 0}),
+                    "ime_fix" => json!({"ok": hub.agent.ime_fix() > 0}),
                     "block" => {
                         let on = v["on"].as_bool().unwrap_or(false);
                         json!({"ok": hub.agent.set_block(on) > 0, "blocked": on})
@@ -1374,6 +1383,10 @@ fn apply_status(shared: &Shared, v: &Value) {
                         })
                         .collect()
                 })
+                .unwrap_or_default(),
+            ime: a["ime"]
+                .as_array()
+                .map(|arr| arr.iter().map(|l| l.as_str().unwrap_or("").to_string()).collect())
                 .unwrap_or_default(),
             shell: a["shell"]
                 .as_array()

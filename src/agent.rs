@@ -96,6 +96,8 @@ pub struct AgentHub {
     blocked: AtomicBool,
     /// 请求 id。
     next_id: AtomicU64,
+    /// 输入法体检 / 修复输出。
+    ime: Mutex<Vec<String>>,
 }
 
 impl AgentHub {
@@ -117,6 +119,7 @@ impl AgentHub {
             shell_out: Mutex::new(Vec::new()),
             blocked: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
+            ime: Mutex::new(Vec::new()),
         })
     }
 
@@ -344,6 +347,34 @@ impl AgentHub {
                         }
                     }
                 }
+                Some("ime") => {
+                    let fixed = msg.get("fixed").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if let Ok(mut g) = self.ime.lock() {
+                        if fixed {
+                            g.clear();
+                        }
+                        if let Some(arr) = msg.get("lines").and_then(|v| v.as_array()) {
+                            for l in arr {
+                                if let Some(t) = l.as_str() {
+                                    g.push(t.to_string());
+                                }
+                            }
+                        }
+                        if g.len() > 60 {
+                            let cut = g.len() - 60;
+                            g.drain(0..cut);
+                        }
+                    }
+                }
+                Some("type") => {
+                    let ok = msg.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if let Some(err) = msg.get("err").and_then(|v| v.as_str()) {
+                        log::warn!("被控机 Unicode 直输失败：{err}");
+                    } else if ok {
+                        let n = msg.get("chars").and_then(|v| v.as_u64()).unwrap_or(0);
+                        log::info!("被控机已直输 {n} 字");
+                    }
+                }
                 Some("file_ack") => {
                     let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("?");
                     let bytes = msg.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -423,6 +454,28 @@ impl AgentHub {
             }
         }
         n
+    }
+
+    /// 让被控机把文本直接注入前台窗口（Windows SendInput Unicode，不依赖输入法）。
+    pub fn type_text(&self, text: &str, enter: bool) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        self.send_all(json!({"cmd": "type", "text": text, "enter": enter}).to_string())
+    }
+
+    /// 让被控机做一次输入法体检。
+    pub fn ime_check(&self) -> usize {
+        self.send_all(json!({"cmd": "ime_check"}).to_string())
+    }
+
+    /// 让被控机修复输入法（要 --allow-fix）。
+    pub fn ime_fix(&self) -> usize {
+        self.send_all(json!({"cmd": "ime_fix"}).to_string())
+    }
+
+    pub fn ime_lines(&self) -> Vec<String> {
+        self.ime.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn request_info(&self) -> usize {
