@@ -983,6 +983,12 @@ impl KvmApp {
                     }
                     return true;
                 }
+                KeyCode::KeyI => {
+                    if let (Some(app), Some(gl)) = (self.app.as_mut(), self.gl_window.as_ref()) {
+                        app.toggle_immersive(gl.window());
+                    }
+                    return true;
+                }
                 KeyCode::KeyS => {
                     if let Some(app) = self.app.as_mut() {
                         app.take_shot();

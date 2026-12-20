@@ -250,6 +250,8 @@ pub struct App {
     rgb: [u8; 3],
     show_log: bool,
     fullscreen: bool,
+    /// 沉浸模式：全屏 + 一个栏都不画，鼠标贴屏幕顶部也不浮出顶栏
+    immersive: bool,
     /// 全屏浮层顶栏当前是否显示（只在状态变化时写日志，不做别的用途）。
     fs_bar_shown: bool,
     toast: Option<(String, Instant)>,
@@ -344,6 +346,7 @@ impl App {
             rgb: [0x20, 0xC0, 0x80],
             show_log: false,
             fullscreen: false,
+            immersive: false,
             fs_bar_shown: false,
             toast: None,
             text_focus: false,
@@ -1121,6 +1124,11 @@ impl App {
         if on != self.fullscreen {
             self.fullscreen = on;
             self.fs_bar_shown = false;
+            // 用系统方式退出全屏时一并退出沉浸，否则既没全屏也没顶栏，只能碰快捷键
+            if !on && self.immersive {
+                self.immersive = false;
+                log::info!("退出全屏，沉浸模式一并关闭");
+            }
             log::info!(
                 "全屏状态被系统改变：{}（顶栏{}）",
                 if on { "全屏" } else { "窗口" },
@@ -1158,6 +1166,31 @@ impl App {
             window.set_fullscreen(None);
             self.fs_hint(false);
         }
+    }
+
+    /// 沉浸模式：只剩画面。
+    ///
+    /// 和全屏的区别就一点——全屏还会在鼠标贴屏幕顶部时把顶栏浮出来，
+    /// 沉浸模式下什么都不浮出，看片、演示、盯长时间任务时不会被打断。
+    /// 进入时自动进全屏，退出回全屏的"顶栏自动隐藏"形态。
+    pub fn toggle_immersive(&mut self, window: &Window) {
+        self.immersive = !self.immersive;
+        if self.immersive {
+            if !self.fullscreen {
+                self.fullscreen = true;
+                window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+            }
+            self.fs_bar_shown = false;
+            self.toast("沉浸模式 · ⌘/Ctrl+Shift+I 退出", pal().dim);
+        } else {
+            self.toast("已退出沉浸模式", pal().dim);
+        }
+        log::info!("沉浸模式：{}", if self.immersive { "开" } else { "关" });
+    }
+
+    /// 当前是否在沉浸模式（顶栏/侧栏/状态条都不画）。
+    pub fn immersive(&self) -> bool {
+        self.immersive
     }
 
     // ================= 特殊键 / 剪贴板 =================
@@ -1544,7 +1577,9 @@ impl App {
         // 全屏时顶栏默认让位给画面：鼠标移到屏幕顶部边缘才以浮层浮出来，
         // 不推挤画面（带外管理大多时间是在"看画面"，顶栏常驻只会挡内容）。
         // 勾了「全屏时常显顶栏」就照常占一行。
-        if !self.fullscreen || self.config.fs_pin_bar {
+        if self.immersive {
+            // 沉浸：顶栏彻底不画，鼠标贴顶也不浮出；⌘⇧I 退出
+        } else if !self.fullscreen || self.config.fs_pin_bar {
             if self.config.ui_mode == "toolbar" {
                 self.rs_bar(ui, window, false);
             } else {
@@ -1557,14 +1592,14 @@ impl App {
                 self.floating_toolbar(ui.ctx(), window);
             }
         }
-        // 全屏时把状态条让给画面
-        if !self.fullscreen {
+        // 全屏时把状态条让给画面；沉浸模式连状态条一起收掉
+        if !self.fullscreen && !self.immersive {
             self.status_bar(ui);
         }
-        if self.show_log {
+        if self.show_log && !self.immersive {
             self.log_panel(ui);
         }
-        if self.config.show_side {
+        if self.config.show_side && !self.immersive {
             self.side_panel(ui, window);
         }
         self.video_panel(ui);
@@ -1858,6 +1893,13 @@ impl App {
                         .clicked()
                     {
                         self.toggle_fullscreen(window);
+                    }
+                    if ui
+                        .button("沉浸")
+                        .on_hover_text("全屏并隐藏所有栏，只剩画面（Cmd/Ctrl+Shift+I）")
+                        .clicked()
+                    {
+                        self.toggle_immersive(window);
                     }
                     let side_on = self.config.show_side;
                     let set_label = if side_on { "设置 ✓" } else { "设置" };
@@ -2566,6 +2608,13 @@ impl App {
                             .clicked()
                         {
                             self.toggle_fullscreen(window);
+                        }
+                        if ui
+                            .button("沉浸")
+                            .on_hover_text("全屏并隐藏所有栏，只剩画面（Cmd/Ctrl+Shift+I）")
+                            .clicked()
+                        {
+                            self.toggle_immersive(window);
                         }
                         if self.fullscreen {
                             // 全屏里顶栏随时会藏起来，这里放个一眼能找到的开关
