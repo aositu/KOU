@@ -254,6 +254,8 @@ pub struct App {
     immersive: bool,
     /// 全屏浮层顶栏当前是否显示（只在状态变化时写日志，不做别的用途）。
     fs_bar_shown: bool,
+    /// 鼠标刚离开顶部时，顶栏再撑到这一刻才收（给"移到下拉菜单上"留时间）
+    fs_bar_hide_at: Option<std::time::Instant>,
     toast: Option<(String, Instant)>,
     /// 侧栏里真正吃键盘的控件（多行输入框 / 可键入的数字框）当前有焦点。
     text_focus: bool,
@@ -348,6 +350,7 @@ impl App {
             fullscreen: false,
             immersive: false,
             fs_bar_shown: false,
+            fs_bar_hide_at: None,
             toast: None,
             text_focus: false,
             pasting: Arc::new(AtomicBool::new(false)),
@@ -1730,10 +1733,35 @@ impl App {
     /// 刚好越过 44px 边界而闪烁。
     fn fs_bar_wanted(&mut self, ctx: &egui::Context) -> bool {
         let top = ctx.content_rect().top() + MENU_BAR_INSET;
-        let want = ctx
+        let hover_top = ctx
             .input(|i| i.pointer.hover_pos())
             .map(|p| p.y <= top + 56.0)
             .unwrap_or(false);
+        // 下拉菜单打开时必须把顶栏钉住：否则鼠标往下一移到菜单上，
+        // 顶栏先判定"鼠标离开顶部"收起，连带把菜单一起带走——三角菜单永远点不中。
+        let menu_open = ctx.any_popup_open();
+        let now = std::time::Instant::now();
+        let want = if hover_top || menu_open {
+            self.fs_bar_hide_at = None;
+            true
+        } else if let Some(at) = self.fs_bar_hide_at {
+            if now < at {
+                // 还在缓冲里：给个重绘唤醒，到点自动收
+                ctx.request_repaint_after(at - now);
+                true
+            } else {
+                self.fs_bar_hide_at = None;
+                false
+            }
+        } else if self.fs_bar_shown {
+            // 刚离开顶部：再撑 700ms，够鼠标滑到菜单第一项上
+            let at = now + Duration::from_millis(700);
+            self.fs_bar_hide_at = Some(at);
+            ctx.request_repaint_after(Duration::from_millis(700));
+            true
+        } else {
+            false
+        };
         // 只在状态翻转时记一行：现场排查"顶栏怎么不出来"时最有用
         if want != self.fs_bar_shown {
             self.fs_bar_shown = want;
