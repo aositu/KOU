@@ -903,20 +903,20 @@ impl App {
                 if on { "全屏" } else { "窗口" },
                 if self.config.fs_pin_bar { "常显" } else { "自动隐藏" }
             );
-            if on {
-                self.fs_hint();
-            }
+            self.fs_hint(on);
         }
     }
 
     /// 进入全屏时统一提示顶栏快捷键。
     ///
     /// 不管是 ⌘⇧F、绿点、三指上滑还是菜单栏进的，都走这里，避免只有快捷键那条路径有提示。
-    fn fs_hint(&mut self) {
-        let msg = if self.config.fs_pin_bar {
-            "全屏：顶栏常显（⌘/Ctrl+Shift+T 切回自动隐藏）"
+    fn fs_hint(&mut self, on: bool) {
+        let msg = if !on {
+            "已退出全屏 · ⌘/Ctrl+Shift+F 再次全屏"
+        } else if self.config.fs_pin_bar {
+            "全屏 · ⌘/Ctrl+Shift+F 退出 · 顶栏常显，⌘/Ctrl+Shift+T 切回自动"
         } else {
-            "全屏：鼠标移到屏幕顶部唤出顶栏（⌘/Ctrl+Shift+T 常显）"
+            "全屏 · ⌘/Ctrl+Shift+F 退出 · 鼠标贴屏幕顶部唤出顶栏 · ⌘/Ctrl+Shift+T 常显"
         };
         self.toast(msg, DIM);
     }
@@ -930,9 +930,10 @@ impl App {
         );
         if self.fullscreen {
             window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
-            self.fs_hint();
+            self.fs_hint(true);
         } else {
             window.set_fullscreen(None);
+            self.fs_hint(false);
         }
     }
 
@@ -2126,17 +2127,23 @@ impl App {
                     } else {
                         rect.min.y + 34.0
                     };
+                    let font = egui::FontId::proportional(13.0);
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(msg.clone(), font, Color32::WHITE);
+                    let w = (galley.size().x + 28.0)
+                        .min((rect.width() - 40.0).max(120.0))
+                        .max(120.0);
+                    let h = galley.size().y + 12.0;
                     let toast_rect = egui::Rect::from_center_size(
                         egui::pos2(rect.center().x, toast_y),
-                        egui::vec2(360.0, 30.0),
+                        egui::vec2(w, h),
                     );
                     ui.painter()
-                        .rect_filled(toast_rect, 6.0, Color32::from_black_alpha(200));
-                    ui.painter().text(
-                        toast_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        msg,
-                        egui::FontId::proportional(13.0),
+                        .rect_filled(toast_rect, 6.0, Color32::from_black_alpha(205));
+                    ui.painter().galley(
+                        toast_rect.min + egui::vec2(14.0, 6.0),
+                        galley,
                         Color32::WHITE,
                     );
                 }
