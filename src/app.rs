@@ -3693,8 +3693,9 @@ impl App {
                     // MCU 状态位
                     match st {
                         Some(st) => {
-                            // 固件上报的这些状态位在部分固件上实测不准（USB1/USB2 常驻为 0，
-                            // NUM/CAPS 也不跟被控机走），摆在顶栏只会误导，于是收进悬浮提示里。
+                            // 实测（2026-12-20，注入 NumLock/CapsLock/ScrollLock 逐位对照）：
+                            //   NUM/CAPS/SCRL 准确，跟随被控机下发的 LED 状态；
+                            //   USB1/USB2 恒为 0（此时键鼠实际可用），不可信，只当固件调试信息。
                             let raw = format!(
                                 "USB1 {} · USB2 {} · NUM {} · CAPS {} · SCRL {}",
                                 if st.usb1_ok() { "通" } else { "断" },
@@ -3704,8 +3705,27 @@ impl App {
                                 if st.scroll_lock() { "开" } else { "关" },
                             );
                             Self::status_badge(ui, "就绪", st.ready());
-                            ui.label(RichText::new("ⓘ").size(11.0).color(pal().dim))
-                                .on_hover_text(format!("固件上报的原始状态位（个别固件不准）\n{raw}"));
+                            // 锁定键：实测跟随被控机 LED，打出来全是大小写/数字键没反应时一眼能看出
+                            let mut locks: Vec<&str> = Vec::new();
+                            if st.caps_lock() {
+                                locks.push("CAPS");
+                            }
+                            if st.num_lock() {
+                                locks.push("NUM");
+                            }
+                            if st.scroll_lock() {
+                                locks.push("SCRL");
+                            }
+                            if !locks.is_empty() {
+                                ui.label(
+                                    RichText::new(locks.join(" · ")).size(11.0).color(pal().warn),
+                                )
+                                .on_hover_text("被控机当前处于这些锁定状态（来自被控机 LED 回报）");
+                            }
+                            ui.label(RichText::new("状态位").size(10.5).color(pal().dim))
+                                .on_hover_text(format!(
+                                    "固件上报的原始状态位\n{raw}\n\n实测（注入按键逐位对照）：\n· NUM / CAPS / SCRL：准，跟随被控机的 LED 状态\n· USB1 / USB2：恒为「断」，此时键鼠实际可用，不可信\n键鼠到底通不通，看「已发 N 包」和画面是否跟随。"
+                                ));
                             let sent = self.shared.packets_sent();
                             if sent > 0 {
                                 ui.label(
