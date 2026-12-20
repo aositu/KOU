@@ -28,6 +28,12 @@ use crate::shot;
 use crate::usb::{DeviceEntry, Service, Shared};
 use crate::video::{self, CameraEntry, VideoLink, VideoSource};
 
+/// 全屏浮层要让开 macOS 菜单栏的高度。
+///
+/// 菜单栏在鼠标到达屏幕顶端时滑下来（标准 24、带刘海机型约 37），
+/// 正好盖在贴顶的浮层上；留出这段空间，浮层永远是完整的。
+const MENU_BAR_INSET: f32 = 40.0;
+
 const ACCENT: Color32 = Color32::from_rgb(0x4C, 0xC2, 0xA0);
 const WARN: Color32 = Color32::from_rgb(0xE6, 0xA2, 0x3C);
 const BAD: Color32 = Color32::from_rgb(0xE0, 0x5A, 0x5A);
@@ -882,6 +888,24 @@ impl App {
         self.stop_video();
     }
 
+    /// 用窗口真实状态校正 `fullscreen`。
+    ///
+    /// 用户可能用 macOS 原生方式退出全屏（绿点 / 三指上滑 / 菜单），
+    /// winit 不会发"我退出全屏了"这种事件，只能靠 Resized 时回读窗口状态。
+    /// 不同步的话会出鬼：窗口已经是普通窗口了，界面还按全屏画浮层，
+    /// 结果浮层贴在标题栏底下被切掉一半。
+    pub fn sync_fullscreen(&mut self, on: bool) {
+        if on != self.fullscreen {
+            self.fullscreen = on;
+            self.fs_bar_shown = false;
+            log::info!(
+                "全屏状态被系统改变：{}（顶栏{}）",
+                if on { "全屏" } else { "窗口" },
+                if self.config.fs_pin_bar { "常显" } else { "自动隐藏" }
+            );
+        }
+    }
+
     pub fn toggle_fullscreen(&mut self, window: &Window) {
         self.fullscreen = !self.fullscreen;
         log::info!(
@@ -990,7 +1014,7 @@ impl App {
         // 不推挤画面（带外管理大多时间是在"看画面"，顶栏常驻只会挡内容）。
         // 勾了「全屏时常显顶栏」就照常占一行。
         if !self.fullscreen || self.config.fs_pin_bar {
-            self.toolbar(ui, window);
+            self.toolbar(ui, window, false);
         } else if self.fs_bar_wanted(ui.ctx()) {
             self.floating_toolbar(ui.ctx(), window);
         }
@@ -1103,7 +1127,7 @@ impl App {
     /// 缓冲给到 56px：顶栏本身约 44px 高，指针按在按钮上时不会因为
     /// 刚好越过 44px 边界而闪烁。
     fn fs_bar_wanted(&mut self, ctx: &egui::Context) -> bool {
-        let top = ctx.content_rect().top();
+        let top = ctx.content_rect().top() + MENU_BAR_INSET;
         let want = ctx
             .input(|i| i.pointer.hover_pos())
             .map(|p| p.y <= top + 56.0)
@@ -1119,13 +1143,15 @@ impl App {
     /// 浮层顶栏：铺满窗口宽度、盖在画面之上，不参与布局，所以画面不会跳动。
     fn floating_toolbar(&mut self, ctx: &egui::Context, window: &Window) {
         let rect = ctx.content_rect();
-        let width = rect.width();
+        // 为什么不让它贴住屏幕最上沿：鼠标一到顶部，macOS 会把菜单栏滑下来（约 24~37px），
+        // 正好盖在浮层上——用户看到的就是"按钮被切掉半个"。所以整体下移一个菜单栏高度，
+        // 再加一圈边距和阴影，明摆着是浮在画面上的卡片，而不是"顶栏卡进菜单栏里"。
         egui::Area::new(egui::Id::new("fs-toolbar"))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.left_top())
             .show(ctx, |ui| {
-                ui.set_width(width);
-                self.toolbar(ui, window);
+                ui.set_width(rect.width());
+                self.toolbar(ui, window, true);
             });
     }
 
@@ -1142,12 +1168,37 @@ impl App {
         self.toast(msg, ACCENT);
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui, window: &Window) {
+    fn toolbar(&mut self, ui: &mut egui::Ui, window: &Window, floating: bool) {
         let st = self.shared.status();
-        egui::Frame::NONE
+        let mut frame = egui::Frame::NONE
             .fill(PANEL)
             .stroke(egui::Stroke::new(0.0, LINE))
-            .inner_margin(egui::Margin::symmetric(12, 8))
+            .inner_margin(egui::Margin::symmetric(12, 8));
+        if floating {
+            // 浮层：铺满宽度、从屏幕最顶端开始，上边不留圆角，
+            // 顶部那 MENU_BAR_INSET 的高度做成同色留白（菜单栏滑下来正好盖住它），
+            // 于是看起来就是一条"从顶部滑下来的工具栏"，而不是悬空卡片。
+            frame = frame
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 8 + MENU_BAR_INSET as i8,
+                    bottom: 8,
+                })
+                .corner_radius(egui::CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 10,
+                    se: 10,
+                })
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 6],
+                    blur: 18,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(150),
+                });
+        }
+        frame
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let connected = self.connected() && self.shared.is_connected();

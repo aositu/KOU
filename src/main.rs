@@ -768,7 +768,13 @@ impl ApplicationHandler<KvmEvent> for KvmApp {
         };
 
         match &event {
-            WindowEvent::Resized(size) => gl_window.resize(*size),
+            WindowEvent::Resized(size) => {
+                gl_window.resize(*size);
+                // 用户可能用 macOS 原生方式进出全屏，这里回读真实状态
+                if let Some(app) = self.app.as_mut() {
+                    app.sync_fullscreen(gl_window.window().fullscreen().is_some());
+                }
+            }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::Focused(false) => app.on_focus_lost(),
             WindowEvent::MouseInput { state, button, .. } => {
