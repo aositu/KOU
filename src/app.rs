@@ -12,7 +12,7 @@
 //!   * 鼠标相对模式锁定指针、隐藏光标，用原始位移（±127 分片）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, RichText};
@@ -162,6 +162,9 @@ pub struct App {
     pub should_quit: bool,
     devices_version: u64,
     was_connected: bool,
+    /// 网页服务自检结果：(地址, 网卡, 结果)。空 = 还没测过。
+    net_probe: Arc<Mutex<Vec<(String, String, crate::netinfo::Probe)>>>,
+    net_probing: Arc<AtomicBool>,
 }
 
 impl App {
@@ -224,6 +227,8 @@ impl App {
             should_quit: false,
             devices_version: u64::MAX,
             was_connected: false,
+            net_probe: Arc::new(Mutex::new(Vec::new())),
+            net_probing: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -540,6 +545,63 @@ impl App {
         }
     }
 
+    /// 换采集分辨率：写配置 + 让真正持卡的那一方重开采集。
+    fn apply_cam_res(&mut self, res: Option<String>) {
+        self.config.cam_res = res.clone();
+        self.save_config();
+        let res_str = res.clone().unwrap_or_else(|| "auto".into());
+        let bus = self.service.as_ref().map(|s| s.is_bus()).unwrap_or(false);
+        if bus {
+            if let Some(svc) = &self.service {
+                if svc.set_video_res(&res_str) {
+                    self.toast(
+                        format!("采集分辨率 → {res_str}（核心服务正在重开采集）"),
+                        ACCENT,
+                    );
+                    return;
+                }
+            }
+            self.toast("换分辨率命令没发出去，检查核心服务", WARN);
+            return;
+        }
+        // 单机模式：自己重开采集
+        self.start_video();
+        self.toast(format!("采集分辨率 → {res_str}"), ACCENT);
+    }
+
+    /// 后台探测每个本机地址能不能真的访问到网页服务。
+    ///
+    /// 为什么放后台：连不通的地址要等 900ms 超时，几条地址串起来会把界面卡住。
+    fn run_net_probe(&mut self) {
+        if self.net_probing.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let port = self.config.web_port;
+        let token = self.config.web_token.clone();
+        let slot = Arc::clone(&self.net_probe);
+        let busy = Arc::clone(&self.net_probing);
+        let notify = Arc::clone(&self.notify);
+        std::thread::Builder::new()
+            .name("kvm-netprobe".into())
+            .spawn(move || {
+                let result = crate::netinfo::probe_all(port, &token);
+                if let Ok(mut g) = slot.lock() {
+                    *g = result;
+                }
+                busy.store(false, Ordering::Relaxed);
+                notify();
+            })
+            .ok();
+    }
+
+    /// 配置里的采集分辨率（None = 自动）。
+    fn cam_want(&self) -> Option<(u32, u32)> {
+        self.config
+            .cam_res
+            .as_deref()
+            .and_then(crate::video::parse_size)
+    }
+
     pub fn start_video(&mut self) {
         // 总线模式：画面由核心服务采一次、广播给所有入口，不再自己开摄像头
         if let Some(bus) = self.service.as_ref().and_then(|s| s.bus()).cloned() {
@@ -555,7 +617,8 @@ impl App {
         };
         self.stop_video();
         self.shared.log(format!("开始采集：{}", entry.display()));
-        match VideoLink::start(entry, Arc::clone(&self.notify)) {
+        let want = self.cam_want();
+        match VideoLink::start(entry, Arc::clone(&self.notify), want) {
             Ok(link) => self.video = Some(VideoSource::Local(link)),
             Err(e) => self.shared.log(format!("启动视频失败：{e}")),
         }
@@ -1867,6 +1930,44 @@ impl App {
             self.save_config();
         }
         ui.checkbox(&mut self.stretch, "视频拉伸铺满（不等比）");
+
+        // 采集分辨率：采集卡最高 1920x1080（没有 4K）。被控机分辨率低时选 720p
+        // 能省一半带宽与解码开销；改完由持卡的一方重开采集。
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("采集分辨率").size(11.0).color(DIM));
+            let cur = self.config.cam_res.clone();
+            let text = cur.clone().unwrap_or_else(|| "自动（最高档）".into());
+            let mut pick: Option<Option<String>> = None;
+            egui::ComboBox::from_id_salt("cam-res")
+                .selected_text(RichText::new(text).size(11.5))
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(cur.is_none(), "自动（最高档）")
+                        .clicked()
+                    {
+                        pick = Some(None);
+                    }
+                    for opt in ["1920x1080", "1280x720", "1024x768", "800x600", "640x480"] {
+                        if ui
+                            .selectable_label(cur.as_deref() == Some(opt), opt)
+                            .clicked()
+                        {
+                            pick = Some(Some(opt.to_string()));
+                        }
+                    }
+                });
+            if let Some(p) = pick {
+                if self.config.cam_res != p {
+                    self.apply_cam_res(p);
+                }
+            }
+        });
+        ui.label(
+            RichText::new("实际生效格式见下方统计；采集卡上限 1080p，选高于被控机分辨率没有收益")
+                .size(10.0)
+                .color(DIM),
+        );
         if ui
             .checkbox(&mut self.config.fs_pin_bar, "全屏时常显顶栏")
             .on_hover_text(
@@ -2007,7 +2108,110 @@ impl App {
                     .size(10.0)
                     .color(DIM),
             );
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("各网卡地址").size(11.0).color(DIM));
+                let busy = self.net_probing.load(Ordering::Relaxed);
+                if ui
+                    .add_enabled(!busy, egui::Button::new(RichText::new("自检").size(11.0)))
+                    .on_hover_text(
+                        "逐个地址真连一次网页服务。VPN 隧道地址（utun/tun）在本机自己连自己\
+                         常常握手成功却拿不到响应——那就换物理网卡地址，或从对端机器访问",
+                    )
+                    .clicked()
+                {
+                    self.run_net_probe();
+                }
+            });
+            let port = self.config.web_port;
+            let token = self.config.web_token.clone();
+            let probes = self.net_probe.lock().map(|g| g.clone()).unwrap_or_default();
+            for a in crate::netinfo::ipv4_addrs() {
+                let url = format!("http://{}:{}/?t={}", a.ip, port, token);
+                let mut copy = false;
+                let mut open = false;
+                ui.horizontal(|ui| {
+                    if ui.small_button("复制").clicked() {
+                        copy = true;
+                    }
+                    if ui.small_button("打开").clicked() {
+                        open = true;
+                    }
+                    ui.label(
+                        RichText::new(format!("{} {}", a.ip, a.label()))
+                            .size(10.5)
+                            .monospace()
+                            .color(if a.is_tunnel() { DIM } else { TEXT }),
+                    );
+                });
+                if copy {
+                    ui.ctx().copy_text(url.clone());
+                    self.toast("链接已复制", ACCENT);
+                }
+                if open {
+                    let _ = std::process::Command::new("open").arg(&url).spawn();
+                }
+                if let Some((_, _, p)) = probes.iter().find(|(ip, _, _)| *ip == a.ip.to_string())
+                {
+                    ui.label(
+                        RichText::new(format!("   {}", p.text()))
+                            .size(10.0)
+                            .color(if p.ok() { ACCENT } else { WARN }),
+                    );
+                }
+            }
         }
+
+        Self::section(ui, "AI 助手（MCP）");
+        ui.label(
+            RichText::new("支持 MCP 的 AI 客户端粘上这段配置，就能直接看画面、按键、点鼠标、切 USB、截图。")
+                .size(10.5)
+                .color(DIM),
+        );
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "/Applications/KVM Card Mini.app/Contents/MacOS/kvm-card-mini".into());
+        let cfg_json = format!(
+            "{{\n  \"mcpServers\": {{\n    \"kvm-card-mini\": {{\n      \"command\": \"{exe}\",\n      \"args\": [\"--mcp\"]\n    }}\n  }}\n}}"
+        );
+        let mut shown = cfg_json.clone();
+        ui.add(
+            egui::TextEdit::multiline(&mut shown)
+                .desired_width(f32::INFINITY)
+                .desired_rows(7)
+                .font(egui::TextStyle::Monospace)
+                .interactive(false),
+        );
+        let mut copy_cfg = false;
+        let mut export_cfg = false;
+        ui.horizontal(|ui| {
+            if ui.small_button("复制配置").clicked() {
+                copy_cfg = true;
+            }
+            if ui.small_button("导出到文件").clicked() {
+                export_cfg = true;
+            }
+        });
+        if copy_cfg {
+            ui.ctx().copy_text(cfg_json.clone());
+            self.toast("MCP 配置已复制", ACCENT);
+        }
+        if export_cfg {
+            let path = crate::config::Config::path()
+                .parent()
+                .map(|d| d.join("mcp.json"))
+                .unwrap_or_else(|| std::path::PathBuf::from("mcp.json"));
+            match std::fs::write(&path, cfg_json.as_bytes()) {
+                Ok(_) => self.toast(format!("已导出：{}", path.display()), ACCENT),
+                Err(e) => self.toast(format!("导出失败：{e}"), BAD),
+            }
+        }
+        ui.label(
+            RichText::new("GUI / 网页 / MCP 三个入口可以同时开，键鼠由核心服务统一发，不会互相抢设备")
+                .size(10.0)
+                .color(DIM),
+        );
 
         Self::section(ui, "快捷键");
         for (key, what) in [

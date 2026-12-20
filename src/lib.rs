@@ -12,6 +12,7 @@ pub mod config;
 pub mod input;
 pub mod keymap;
 pub mod mcp;
+pub mod netinfo;
 pub mod offmain;
 pub mod protocol;
 pub mod record;

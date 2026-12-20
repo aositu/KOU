@@ -99,7 +99,7 @@ impl Server {
             .cloned()
             .ok_or_else(|| anyhow!("没有找到采集卡（UVC 设备）"))?;
         let notify: crate::app::Notify = Arc::new(|| {});
-        self.video = Some(VideoSource::Local(VideoLink::start(cam, notify)?));
+        self.video = Some(VideoSource::Local(VideoLink::start(cam, notify, None)?));
         Ok(())
     }
 

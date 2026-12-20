@@ -32,6 +32,11 @@ pub struct Config {
     pub auto_video: bool,
     /// 上次用的摄像头名（恢复选择用）。
     pub camera: Option<String>,
+    /// 采集分辨率，形如 "1920x1080"；None = 自动（挑能开起来的最高档）。
+    ///
+    /// 采集卡一共 22 个格式，最大 1920x1080（没有 4K）。被控机分辨率低的时候
+    /// 用 720p 采集能省一半带宽和 CPU，所以给用户一个旋钮。
+    pub cam_res: Option<String>,
     /// 上次是否是相对鼠标模式。
     pub mouse_rel: bool,
     /// 单次按键的保持时长（毫秒）。太短会被被控机的 HID 轮询漏掉。
@@ -76,6 +81,7 @@ impl Default for Config {
             record_audio: true,
             auto_video: true,
             camera: None,
+            cam_res: None,
             mouse_rel: false,
             key_hold_ms: 40,
             show_side: true,
@@ -124,6 +130,14 @@ impl Config {
         }
         if self.record_dir.as_os_str().is_empty() {
             self.record_dir = Self::default().record_dir;
+        }
+        // 分辨率写坏了就当自动，不要拿一个打不开的尺寸去开相机
+        if let Some(res) = &self.cam_res {
+            let ok = crate::video::parse_size(res).is_some();
+            if !ok {
+                log::warn!("cam_res 不是 WxH 形式，按自动处理：{res}");
+                self.cam_res = None;
+            }
         }
         // 端口 0/1-1023 是特权端口或非法值，直接回落到默认
         if self.web_port < 1024 {

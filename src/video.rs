@@ -170,7 +170,7 @@ pub struct VideoLink {
 
 impl VideoLink {
     /// 启动采集。失败时的 error 已经是给人看的中文提示。
-    pub fn start(entry: CameraEntry, notify: Notify) -> Result<Self> {
+    pub fn start(entry: CameraEntry, notify: Notify, want: Option<(u32, u32)>) -> Result<Self> {
         let shared = Arc::new(VideoShared::new());
         let stop = Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
@@ -180,7 +180,7 @@ impl VideoLink {
         let join = std::thread::Builder::new()
             .name("kvm-video".into())
             .spawn(move || {
-                capture_loop(entry, thread_shared, thread_stop, notify);
+                capture_loop(entry, thread_shared, thread_stop, notify, want);
                 let _ = done_tx.send(());
             })
             .context("无法创建采集线程")?;
@@ -226,8 +226,9 @@ fn capture_loop(
     shared: Arc<VideoShared>,
     stop: Arc<AtomicBool>,
     notify: Notify,
+    want: Option<(u32, u32)>,
 ) {
-    let mut session = match open_camera(&entry) {
+    let mut session = match open_camera(&entry, want) {
         Ok(s) => s,
         Err(e) => {
             set_error(&shared, &notify, e.to_string());
@@ -325,11 +326,50 @@ const CANDIDATE_FORMATS: &[(u32, u32, u32, FrameFormat)] = &[
     (640, 480, 30, FrameFormat::RAWRGB),
 ];
 
-fn open_camera(entry: &CameraEntry) -> Result<Session> {
+/// 解析 "1920x1080" / "1920X1080" / "1920*1080"。
+pub fn parse_size(s: &str) -> Option<(u32, u32)> {
+    let low = s.to_lowercase();
+    let (w, h) = low.split_once(['x', '*', '×'])?;
+    let w: u32 = w.trim().parse().ok()?;
+    let h: u32 = h.trim().parse().ok()?;
+    // 采集卡上限 1920x1080，别让配置写出一个不可能的值
+    if !(160..=1920).contains(&w) || !(120..=1080).contains(&h) {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// 用户指定了分辨率时：先把这一档的几种像素格式排在前面，其余候选留作回退。
+///
+/// 不能只试指定档——有些档位在特定像素格式下开不起来（MJPEG 在 macOS 上直接
+/// 被 AVFoundation 拒），只试一档会得到"打不开"，回退到可用格式比报错好。
+fn candidates_for(want: Option<(u32, u32)>) -> Vec<(u32, u32, u32, FrameFormat)> {
+    let base: Vec<(u32, u32, u32, FrameFormat)> = CANDIDATE_FORMATS.to_vec();
+    let Some((w, h)) = want else {
+        return base;
+    };
+    let mut out: Vec<(u32, u32, u32, FrameFormat)> = Vec::with_capacity(base.len() + 2);
+    for fmt in [FrameFormat::YUYV, FrameFormat::MJPEG, FrameFormat::RAWRGB] {
+        for fps in [30u32, 60u32] {
+            out.push((w, h, fps, fmt));
+        }
+    }
+    for item in base {
+        if !(item.0 == w && item.1 == h) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn open_camera(entry: &CameraEntry, want: Option<(u32, u32)>) -> Result<Session> {
     let mut last_err: Option<String> = None;
     let mut fallback: Option<(Camera, CameraFormat)> = None;
 
-    for &(w, h, fps, fmt) in CANDIDATE_FORMATS {
+    let table = candidates_for(want);
+    // 指定了分辨率时，第一档协商成功就收（用户本来也不是要 1080p 以外的档）
+    let user_pick = want.is_some();
+    for (w, h, fps, fmt) in table {
         let want = CameraFormat::new(Resolution::new(w, h), fmt, fps);
         let request =
             RequestedFormat::new::<RgbAFormat>(RequestedFormatType::Closest(want));
@@ -353,6 +393,25 @@ fn open_camera(entry: &CameraEntry) -> Result<Session> {
                     describe_format(&want),
                     describe_format(&got)
                 );
+                if user_pick {
+                    // 用户选定档位：协商成功就用它（哪怕被系统微调了一档），不再扫全表
+                    let (cw, ch) = (got.resolution().width(), got.resolution().height());
+                    log::info!(
+                        "打开采集卡（按用户档位 {}x{}，实际 {}x{}）：{}",
+                        w,
+                        h,
+                        cw,
+                        ch,
+                        describe_format(&got)
+                    );
+                    return Ok(Session {
+                        width: cw as usize,
+                        height: ch as usize,
+                        format: got.format(),
+                        desc: describe_format(&got),
+                        camera,
+                    });
+                }
                 if fallback.is_none() {
                     fallback = Some((camera, got));
                 }

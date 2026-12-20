@@ -873,6 +873,14 @@ impl Service {
         }
     }
 
+    /// 换采集分辨率：总线模式交给核心服务重开采集卡，单机模式返回 false。
+    pub fn set_video_res(&self, res: &str) -> bool {
+        match self {
+            Service::Local(_) => false,
+            Service::Bus(b) => b.set_video_res(res),
+        }
+    }
+
     pub fn web_stop(&self) -> bool {
         match self {
             Service::Local(_) => false,

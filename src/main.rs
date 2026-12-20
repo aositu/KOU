@@ -26,6 +26,36 @@ use winit::window::WindowId;
 
 const APP_TITLE: &str = "KVM Card Mini";
 
+/// `--net-diag`：把本机每块网卡的地址逐个真连一次网页服务。
+///
+/// 用户的典型现场：机器上挂着以太网 + EasyTier + 某 VPN 的 utun，浏览器打开
+/// "app 显示的那个链接"却不通。这里一条一条打印通/不通，省得来回猜。
+fn net_diag() -> Result<()> {
+    let cfg = kvm_card_mini::config::Config::load();
+    let port = cfg.web_port;
+    let token = cfg.web_token.clone();
+    println!("网页服务端口：{port}（token 长度 {}）", token.len());
+    let addrs = kvm_card_mini::netinfo::ipv4_addrs();
+    if addrs.is_empty() {
+        println!("没有找到任何 IPv4 地址");
+        return Ok(());
+    }
+    for a in &addrs {
+        let r = kvm_card_mini::netinfo::probe(&a.ip.to_string(), port, &token);
+        println!("  {:<16} {:<18} {}", a.ip.to_string(), a.label(), r.text());
+        if a.is_tunnel() && !r.ok() {
+            println!(
+                "      ↑ 隧道地址在本机自己连自己经常握手成功却拿不到响应，换成物理网卡地址或从对端访问"
+            );
+        }
+    }
+    if let Some(best) = kvm_card_mini::netinfo::best_lan_ip() {
+        println!("
+建议分享的链接：http://{best}:{port}/?t={token}");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     init_logging();
 
@@ -67,6 +97,9 @@ fn main() -> Result<()> {
     }
     if args.iter().any(|a| a == "--probe-camera") {
         return probe_camera();
+    }
+    if args.iter().any(|a| a == "--net-diag") {
+        return net_diag();
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_help();
@@ -288,6 +321,7 @@ fn print_help() {
   {bin}                启动图形界面
   {bin} --probe        命令行自检：USB 描述符、读状态应答、USB 切换状态
   {bin} --probe-camera 列出系统摄像头（只枚举，不打开，不需要相机权限）
+  {bin} --net-diag   逐个网卡探测网页服务（浏览器打不开时先跑这个）
   {bin} --selftest-input 真发一遍键鼠报文（验证卡是否接受写入）
   {bin} --audio-probe    打开采集卡的 UAC 输入 3 秒，看能否收到被控机声音
   {bin} --shot-once      取一帧存 PNG（验证截图链路，不开窗口）
@@ -348,7 +382,7 @@ fn record_test_body(secs: u64) -> Result<()> {
         return Ok(());
     };
     let notify: app::Notify = Arc::new(|| {});
-    let link = video::VideoLink::start(cam, notify)?;
+    let link = video::VideoLink::start(cam, notify, None)?;
     // 等第一帧，拿到真实分辨率
     let mut first = None;
     for _ in 0..40 {
@@ -424,7 +458,7 @@ fn shot_once() -> Result<()> {
     };
     println!("  打开：{}", cam.display());
     let notify: app::Notify = Arc::new(|| {});
-    let link = video::VideoLink::start(cam, notify)?;
+    let link = video::VideoLink::start(cam, notify, None)?;
     let mut waited = Duration::ZERO;
     loop {
         std::thread::sleep(Duration::from_millis(200));

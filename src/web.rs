@@ -273,7 +273,15 @@ async fn run_standalone(opts: WebOptions) -> Result<()> {
 }
 
 /// 本机对外 IPv4（拿不到就回落到 127.0.0.1）。
+///
+/// 踩过的坑：原来用 `UdpSocket::connect(8.8.8.8)` 取"出口地址"，机器上开着
+/// EasyTier / 各类 VPN 时它会返回**隧道网卡**的地址（例如 utun 上的 10.20.0.1），
+/// 用户拿这个链接在自己机器上打开，包被路由进隧道再折回来，TCP 能握手却拿不到
+/// 响应，浏览器就显示"无法访问"。所以先按网卡枚举挑物理网卡，最后才用出口地址兜底。
 pub fn local_ip() -> Option<String> {
+    if let Some(ip) = crate::netinfo::best_lan_ip() {
+        return Some(ip);
+    }
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("8.8.8.8:80").ok()?;
     let ip = sock.local_addr().ok()?.ip();

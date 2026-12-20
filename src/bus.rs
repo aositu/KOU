@@ -100,6 +100,8 @@ struct Hub {
     last_size: Mutex<Option<(usize, usize)>>,
     /// 录制命令入口（GUI / 网页拿的是这个句柄，不直接碰 Recorder）
     rec_tx: Sender<RecMsg>,
+    /// 换分辨率：给采集监督线程发"重开采集 + 想要的尺寸"
+    vid_tx: Mutex<Option<Sender<Option<(u32, u32)>>>>,
 }
 
 /// 录制控制句柄：GUI / 网页只发命令，编码器在核心服务里。
@@ -624,6 +626,19 @@ fn handle_client(stream: UnixStream, hub: Arc<Hub>) {
                     }
                 }
             }
+            "video" => {
+                // 换采集分辨率："" / "auto" 表示回到自动挑最高档
+                let want = match v["res"].as_str().unwrap_or("") {
+                    "" | "auto" => None,
+                    s => video::parse_size(s),
+                };
+                if let Ok(g) = hub.vid_tx.lock() {
+                    if let Some(tx) = g.as_ref() {
+                        let _ = tx.send(want);
+                    }
+                }
+                let _ = out_tx.send(json_msg(&snapshot(&hub)));
+            }
             "record" => {
                 let action = v["action"].as_str().unwrap_or("stop");
                 let cmd = if action == "start" { RecCmd::Start } else { RecCmd::Stop };
@@ -697,7 +712,8 @@ fn start_camera(cfg: &Config, notify: Notify) -> Option<VideoLink> {
         })
         .or_else(|| cams.first())?
         .clone();
-    match VideoLink::start(entry, notify) {
+    let want = cfg.cam_res.as_deref().and_then(video::parse_size);
+    match VideoLink::start(entry, notify, want) {
         Ok(link) => Some(link),
         Err(e) => {
             log::warn!("核心服务启动采集失败：{e:#}");
@@ -754,6 +770,7 @@ pub fn run_core() -> Result<()> {
         rec_state: Arc::new(Mutex::new(RecState::default())),
         last_size: Mutex::new(None),
         rec_tx: rec_tx.clone(),
+        vid_tx: Mutex::new(None),
     });
 
     // 录制线程：独占 Recorder（不是 Send），finish() 也不会卡住帧泵
@@ -774,18 +791,47 @@ pub fn run_core() -> Result<()> {
     log::info!("核心服务监听 {}", path.display());
 
     // 帧泵：取最新帧 → 广播给所有客户端（同一帧只序列化一次）
-    if let Some(link) = video_link {
+    // 帧泵 + 采集监督：同一帧只序列化一次；收到"换分辨率"就把采集卡重开一遍。
+    let (vid_tx, vid_rx) = bounded::<Option<(u32, u32)>>(4);
+    if let Ok(mut g) = hub.vid_tx.lock() {
+        *g = Some(vid_tx);
+    }
+    if video_link.is_some() {
         let hub = Arc::clone(&hub);
-        let shared_v = Arc::clone(&link.shared);
+        let cfg0 = cfg.clone();
         thread::Builder::new()
             .name("kvm-bus-frames".into())
             .spawn(move || {
-                // 采集链路的持有者：这里不能把它 drop 掉，否则采集线程立刻退出
-                let _keep_link = link;
+                // 采集链路的持有者：这里不能 drop，否则采集线程立刻退出
+                let mut link = video_link;
                 let mut last_seq = 0u64;
                 loop {
-                    thread::sleep(Duration::from_millis(3));
-                    let Some(frame) = shared_v.take() else {
+                    // 重开采集：旧链路必须先 drop，USB 等时带宽/接口才会真正释放
+                    if let Ok(want) = vid_rx.try_recv() {
+                        log::info!(
+                            "核心服务：重开采集（{}）",
+                            want.map(|(w, h)| format!("{w}x{h}"))
+                                .unwrap_or_else(|| "自动".into())
+                        );
+                        drop(link.take());
+                        if let Ok(mut g) = hub.video.lock() {
+                            *g = None;
+                        }
+                        let mut cfg = cfg0.clone();
+                        cfg.cam_res = want.map(|(w, h)| format!("{w}x{h}"));
+                        link = start_camera(&cfg, Arc::new(|| {}));
+                        if let Ok(mut g) = hub.video.lock() {
+                            *g = link.as_ref().map(|l| Arc::clone(&l.shared));
+                        }
+                        last_seq = 0;
+                        continue;
+                    }
+                    let Some(sv) = link.as_ref().map(|l| Arc::clone(&l.shared)) else {
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    };
+                    let Some(frame) = sv.take() else {
+                        thread::sleep(Duration::from_millis(3));
                         continue;
                     };
                     if let Ok(mut g) = hub.last_size.lock() {
@@ -1102,6 +1148,11 @@ impl BusClient {
     /// 开始/停止录制（目标在核心服务里）。
     pub fn record_action(&self, action: &str) -> bool {
         self.request(json!({"cmd": "record", "action": action}))
+    }
+
+    /// 换采集分辨率（`"auto"` 表示自动挑最高档）。
+    pub fn set_video_res(&self, res: &str) -> bool {
+        self.request(json!({"cmd": "video", "res": res}))
     }
 
     /// 让核心服务重启/停止网页监听。
