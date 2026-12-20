@@ -2645,21 +2645,20 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(12, 2)),
             )
             .show(ui, |ui| {
+                // 必须给内容一个宽度上限：ScrollArea 的 auto_shrink(false) 会让长行
+                // （比如「1920x1080 YUYV · 60 fps · 已收 N 帧」）把内容撑到全窗口宽，
+                // 面板随之变宽、文字还会被挤到可视区外，看起来就是"设置面板打不开/关不掉"。
+                ui.set_max_width(330.0);
                 ui.horizontal(|ui| {
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("收起侧栏（⌘B 也可以）")
+                        .clicked()
+                    {
+                        self.config.show_side = false;
+                        self.save_config();
+                    }
                     ui.label(RichText::new("设置").size(12.0).color(TEXT).strong());
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if ui
-                                .small_button("×")
-                                .on_hover_text("收起侧栏（⌘B 也可以）")
-                                .clicked()
-                            {
-                                self.config.show_side = false;
-                                self.save_config();
-                            }
-                        },
-                    );
                 });
                 ui.separator();
                 egui::ScrollArea::vertical()
