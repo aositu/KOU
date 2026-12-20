@@ -903,7 +903,22 @@ impl App {
                 if on { "全屏" } else { "窗口" },
                 if self.config.fs_pin_bar { "常显" } else { "自动隐藏" }
             );
+            if on {
+                self.fs_hint();
+            }
         }
+    }
+
+    /// 进入全屏时统一提示顶栏快捷键。
+    ///
+    /// 不管是 ⌘⇧F、绿点、三指上滑还是菜单栏进的，都走这里，避免只有快捷键那条路径有提示。
+    fn fs_hint(&mut self) {
+        let msg = if self.config.fs_pin_bar {
+            "全屏：顶栏常显（⌘/Ctrl+Shift+T 切回自动隐藏）"
+        } else {
+            "全屏：鼠标移到屏幕顶部唤出顶栏（⌘/Ctrl+Shift+T 常显）"
+        };
+        self.toast(msg, DIM);
     }
 
     pub fn toggle_fullscreen(&mut self, window: &Window) {
@@ -915,9 +930,7 @@ impl App {
         );
         if self.fullscreen {
             window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
-            if !self.config.fs_pin_bar {
-                self.toast("全屏：鼠标移到屏幕顶部可唤出工具栏（⌘/Ctrl+Shift+T 常显）", DIM);
-            }
+            self.fs_hint();
         } else {
             window.set_fullscreen(None);
         }
@@ -1143,9 +1156,10 @@ impl App {
     /// 浮层顶栏：铺满窗口宽度、盖在画面之上，不参与布局，所以画面不会跳动。
     fn floating_toolbar(&mut self, ctx: &egui::Context, window: &Window) {
         let rect = ctx.content_rect();
-        // 为什么不让它贴住屏幕最上沿：鼠标一到顶部，macOS 会把菜单栏滑下来（约 24~37px），
-        // 正好盖在浮层上——用户看到的就是"按钮被切掉半个"。所以整体下移一个菜单栏高度，
-        // 再加一圈边距和阴影，明摆着是浮在画面上的卡片，而不是"顶栏卡进菜单栏里"。
+        // 鼠标一到屏幕顶部，macOS 会把菜单栏滑下来（约 24~37px），正好盖在浮层上——
+        // 用户看到的就是"按钮被切掉半个"。所以浮层从屏幕顶端铺满宽度画，但顶部留
+        // MENU_BAR_INSET 的同色留白当作让位区（菜单栏下来正好压在这段空白上），
+        // 按钮行排在留白之下，视觉上像一条从顶部滑下来的面板。
         egui::Area::new(egui::Id::new("fs-toolbar"))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.left_top())
