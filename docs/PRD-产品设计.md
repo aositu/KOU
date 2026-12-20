@@ -1,4 +1,4 @@
-# KVM Card Mini 客户端 · 产品设计（PRD v1.0）
+# KOU 客户端 · 产品设计（PRD v1.0）
 
 > 作者视角：产品经理。硬件是既定的（CH582F HID + MS2131 UVC 采集卡），
 > 本文只设计「软件这一半」该长成什么样，以及哪些事明确不做。
@@ -66,8 +66,8 @@
 | 键鼠 | 绝对/相对鼠标、组合键、单键保持可调、中文经剪贴板注入 | 已实现 |
 | 状态 | 连接状态、键鼠锁定灯（Num/Caps/Scroll）、USB1/USB2 | 已实现（部分状态位固件不可信，见 §7） |
 | 切换/复位 | 切到主控/被控、信号悬空、MCU 软复位 | 已实现 |
-| 截图 | 一键存 PNG，默认 `~/Pictures/KVM Card Mini` | 已实现 |
-| 录像 | 带声音的 MP4，默认 `~/Movies/KVM Card Mini`，可改目录 | 已实现（macOS） |
+| 截图 | 一键存 PNG，默认 `~/Pictures/KOU` | 已实现 |
+| 录像 | 带声音的 MP4，默认 `~/Movies/KOU`，可改目录 | 已实现（macOS） |
 | 多入口共存 | GUI / 网页 / MCP 同时用一张卡 | 已实现（核心服务总线） |
 
 ### P1 —— 决定它能不能"卖"的能力
@@ -243,7 +243,7 @@
 
 > 绝不能拿 HID 路径当 id：实测重连后 `DevSrvsID:...` 会变。
 
-设备 id 形如 `kvm-413d2107-SN0001`，只做键，不展示给用户。展示用用户起的名（默认 `KVM Card Mini #1`）。
+设备 id 形如 `kvm-413d2107-SN0001`，只做键，不展示给用户。展示用用户起的名（默认 `KOU #1`）。
 
 ## B2 配置结构（v2）
 
@@ -257,8 +257,8 @@
       "id": "kvm-413d2107-SN0001",
       "label": "机房 A · 工控机 3",
       "camera": "ast-kvm",
-      "shot_dir": "~/Pictures/KVM Card Mini/机房A-工控机3",
-      "record_dir": "~/Movies/KVM Card Mini/机房A-工控机3",
+      "shot_dir": "~/Pictures/KOU/机房A-工控机3",
+      "record_dir": "~/Movies/KOU/机房A-工控机3",
       "key_hold_ms": null,
       "mouse_rel": false,
       "hotkeys": { "screenshot": "CmdOrCtrl+Shift+S", "record": "CmdOrCtrl+Shift+R" },
@@ -344,7 +344,7 @@ idle --start--> starting(等音频锚点≤400ms) --> recording --stop--> finali
 
 ## C4 文件与磁盘
 
-- 命名：`KVM_YYYY-MM-DD_HH-MM-SS.mp4`（沿用现有），同秒冲突加 `-2`。
+- 命名：`KOU_YYYY-MM-DD_HH-MM-SS.mp4`（沿用现有），同秒冲突加 `-2`。
 - 目录：设备 `record_dir`，不存在时创建；不可写时**启动阶段就报错**，不要录到一半才发现。
 - 磁盘保护：开始前检查剩余空间，低于 `码率 × 预计时长 + 500MB` 时警告；低于 200MB 直接拒绝并提示。
 - 异常：核心服务被 kill 时文件可能损坏 → 写入过程中每 2 秒 `flush`，并在关停流程里留 3 秒收尾。
@@ -442,9 +442,9 @@ GUI 里的开关只是"给核心服务发一条 start/stop"，不是自己起服
 因此"只装一个软件"的落法是：**一个二进制，按参数切成四种角色**，GUI 启动时自动拉起核心服务（已有行为）。
 
 ```
-KVM Card Mini.app        → 默认：GUI + 自动拉起核心服务
-KVM Card Mini --core   → 无窗口设备代理（含 Web 监听，受配置控制）
-KVM Card Mini --mcp      → stdio MCP（AI 客户端调用）
+KOU.app        → 默认：GUI + 自动拉起核心服务
+KOU --core   → 无窗口设备代理（含 Web 监听，受配置控制）
+KOU --mcp      → stdio MCP（AI 客户端调用）
 浏览器                    → http://host:port/?t=token
 ```
 

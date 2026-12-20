@@ -135,7 +135,7 @@ pub fn probe(ip: &str, port: u16, token: &str) -> Probe {
         format!("/api/status?t={token}")
     };
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {ip}:{port}\r\nUser-Agent: kvm-card-mini-diag\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {ip}:{port}\r\nUser-Agent: kou-diag\r\nConnection: close\r\n\r\n"
     );
     if let Err(e) = stream.write_all(req.as_bytes()) {
         return Probe::Fail(format!("发送请求失败：{e}"));
@@ -196,7 +196,7 @@ pub fn http_request(method: &str, url: &str, token: &str, body: Option<&str>) ->
     let _ = stream.set_write_timeout(Some(Duration::from_millis(2500)));
 
     let mut head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: kvm-card-mini\r\nConnection: close\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: kou\r\nConnection: close\r\n"
     );
     if !token.is_empty() {
         head.push_str(&format!("X-Token: {token}\r\n"));

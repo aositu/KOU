@@ -183,7 +183,7 @@ impl Recorder {
         with_audio: bool,
     ) -> Result<Self> {
         crate::config::ensure_dir(dir).map_err(|e| anyhow!(e))?;
-        let path = unique_path(dir, "KVM", "mp4");
+        let path = unique_path(dir, "KOU", "mp4");
 
         unsafe {
             let ns_path = NSString::from_str(&path.to_string_lossy());
@@ -473,7 +473,7 @@ impl Recorder {
         // 一旦写盘回调不及时（比如没有 runloop 的线程），池被拿空后
         // CVPixelBufferPoolCreatePixelBuffer 会**永久阻塞**，整个录制线程卡死。
         // 自己建 CVPixelBuffer 慢一点，但永远拿得到，不会卡。
-        let use_pool = std::env::var("KVM_RECORD_USE_POOL").is_ok();
+        let use_pool = std::env::var("KOU_RECORD_USE_POOL").is_ok();
         if use_pool {
             if self.pool.is_none() {
                 self.pool = self.adaptor.pixelBufferPool();

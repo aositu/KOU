@@ -53,19 +53,19 @@ $ curl http://10.20.0.1:7788/api/status
 命令行等价物：
 
 ```
-kvm-card-mini --net-diag
+kou --net-diag
 ```
 
 ## 3. AI 助手（MCP）配置面板
 
 侧栏新增「AI 助手（MCP）」：直接把可粘贴的客户端配置贴在界面上，可「复制配置」或
-「导出到文件」（写到 `~/Library/Application Support/KVM Card Mini/mcp.json`）。
+「导出到文件」（写到 `~/Library/Application Support/KOU/mcp.json`）。
 
 ```json
 {
   "mcpServers": {
-    "kvm-card-mini": {
-      "command": "/Applications/KVM Card Mini.app/Contents/MacOS/kvm-card-mini",
+    "kou": {
+      "command": "/Applications/KOU.app/Contents/MacOS/kou",
       "args": ["--mcp"]
     }
   }

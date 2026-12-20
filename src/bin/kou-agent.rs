@@ -1,16 +1,16 @@
-//! kvm-agent —— 跑在**被控机**上的小客户端。
+//! kou-agent —— 跑在**被控机**上的小客户端。
 //!
 //! 装上它，主控那边的剪贴板就能双向直通（中文、emoji、长文本都不丢），不需要浏览器中转页，
 //! 也不受 HID 只能敲 ASCII 的限制。它只做一件事：连主控、同步剪贴板，不采集屏幕、不装服务。
 //!
 //! 用法：
 //! ```text
-//! kvm-agent --host 192.168.1.10 --port 7799 --token <主控网页 token>
-//! kvm-agent --host … --token … --no-write      只收不写（排查用，内容打印到终端）
-//! kvm-agent --host … --token … --once          推一次本机剪贴板就退出
+//! kou-agent --host 192.168.1.10 --port 7799 --token <主控网页 token>
+//! kou-agent --host … --token … --no-write      只收不写（排查用，内容打印到终端）
+//! kou-agent --host … --token … --once          推一次本机剪贴板就退出
 //! ```
 //!
-//! 编译：`cargo build --release --bin kvm-agent`
+//! 编译：`cargo build --release --bin kou-agent`
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
@@ -47,7 +47,7 @@ fn main() {
     let host = get("--host").unwrap_or_else(|| "127.0.0.1".into());
     let port = get("--port")
         .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(kvm_card_mini::agent::AGENT_PORT);
+        .unwrap_or(kou::agent::AGENT_PORT);
     let token = get("--token").unwrap_or_default();
     let name = get("--name").unwrap_or_else(hostname);
     let no_write = args.iter().any(|a| a == "--no-write");
@@ -56,12 +56,12 @@ fn main() {
 
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "kvm-agent —— 被控机剪贴板直通\n\n\
+            "kou-agent —— 被控机剪贴板直通\n\n\
              {bin} --host <主控IP> --port {port} --token <token> [--name 本机名] [--no-write] [--once] [-q]\n\n\
              --no-write  只接收并打印，不写本机剪贴板（排查用）\n\
              --once      把本机剪贴板推一次就退出\n",
             bin = env!("CARGO_PKG_NAME"),
-            port = kvm_card_mini::agent::AGENT_PORT
+            port = kou::agent::AGENT_PORT
         );
         return;
     }
@@ -161,7 +161,7 @@ fn run_once(
         let writer = Arc::clone(&writer);
         std::thread::spawn(move || {
             if once {
-                if let Some(text) = kvm_card_mini::clipboard::read() {
+                if let Some(text) = kou::clipboard::read() {
                     if !text.is_empty() {
                         let msg = json!({"ev": "clip", "text": text}).to_string();
                         if let Ok(mut w) = writer.lock() {
@@ -178,7 +178,7 @@ fn run_once(
             }
             while running.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(400));
-                let Some(text) = kvm_card_mini::clipboard::read() else {
+                let Some(text) = kou::clipboard::read() else {
                     continue;
                 };
                 if text.is_empty() {
@@ -227,7 +227,7 @@ fn run_once(
                 }
                 if no_write {
                     println!("↓ 收到 {} 字（--no-write）：{text}", text.chars().count());
-                } else if kvm_card_mini::clipboard::write(text) {
+                } else if kou::clipboard::write(text) {
                     if !quiet {
                         println!("↓ 已写入本机剪贴板 {} 字", text.chars().count());
                     }

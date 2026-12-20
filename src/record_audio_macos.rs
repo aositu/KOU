@@ -171,7 +171,7 @@ impl AudioCapture {
     pub fn start(self, sink: Arc<AudioSink>) -> Result<AudioTap> {
         unsafe {
             let delegate = AudioTapDelegate::new(sink);
-            let queue = DispatchQueue::new("cc.reo.kvmcardmini.audio-tap", None);
+            let queue = DispatchQueue::new("cc.reo.kou.audio-tap", None);
             self.output.setSampleBufferDelegate_queue(
                 Some(ProtocolObject::from_ref(&*delegate)),
                 Some(&queue),

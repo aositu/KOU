@@ -7,7 +7,7 @@ KVM 卡只提供 HID **输入**端点：能敲键、能移鼠标，没有文本�
 「被控机复制 → 主控」在物理上完全做不到。
 
 要让剪贴板真正双向、中文/emoji 不丢，只能在被控机上跑一个小程序，走网络交换文本。
-这就是 `kvm-agent`：纯 Rust、单文件、不装服务、不写注册表，退出即干净。
+这就是 `kou-agent`：纯 Rust、单文件、不装服务、不写注册表，退出即干净。
 
 不装它也能用：桌面/网页里的「剪贴板中转」仍然可用（通过浏览器或 API 手工搬文本）。
 
@@ -18,11 +18,11 @@ KVM 卡只提供 HID **输入**端点：能敲键、能移鼠标，没有文本�
 被控机上：
 
 ```bash
-kvm-agent --host 192.168.100.107 --port 7799 --token <主控的 web_token> --name WIN-XLITE
+kou-agent --host 192.168.100.107 --port 7799 --token <主控的 web_token> --name WIN-XLITE
 ```
 
 - `--host` 主控的局域网 IP 或 Tailscale IP（`100.x.x.x`）
-- `--token` 必须与主控 `~/Library/Application Support/KVM Card Mini/config.json` 里的 `web_token` 一致
+- `--token` 必须与主控 `~/Library/Application Support/KOU/config.json` 里的 `web_token` 一致
 - `--name` 面板上显示的名字，默认取主机名
 - `--no-write` 只打印不写剪贴板，用来验证链路
 - `--once` 跑一次就退出（排查用）
@@ -71,12 +71,12 @@ token 就是唯一的门禁，泄露了就在设置里换一个（会同时换�
 ## 自己编译
 
 ```bash
-cargo build --release --bin kvm-agent
+cargo build --release --bin kou-agent
 ```
 
-产物 `target/release/kvm-agent`（Windows 是 `kvm-agent.exe`）。三个平台都有 CI：
-`.github/workflows/build-agent.yml` 推上去就出 `kvm-agent-windows-x64.exe`、
-`kvm-agent-macos-arm64`、`kvm-agent-linux-x64`。
+产物 `target/release/kou-agent`（Windows 是 `kou-agent.exe`）。三个平台都有 CI：
+`.github/workflows/build-agent.yml` 推上去就出 `kou-agent-windows-x64.exe`、
+`kou-agent-macos-arm64`、`kou-agent-linux-x64`。
 
 Linux 上因为同一个 lib 里还有采集/音频代码，需要 `libasound2-dev libudev-dev libxkbcommon-dev` 等系统库，CI 里已经装了。
 

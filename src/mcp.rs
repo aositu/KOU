@@ -1,7 +1,7 @@
 //! MCP（Model Context Protocol）服务端：让 AI 直接操作这台 KVM。
 //!
 //! 传输是 **stdio + 换行分隔的 JSON-RPC 2.0**（MCP 的标准做法，Claude Desktop、
-//! 各类 Agent 客户端都这么接）。跑法：`kvm-card-mini --mcp`。
+//! 各类 Agent 客户端都这么接）。跑法：`kou --mcp`。
 //!
 //! 为什么单独开一个进程而不是挂在 GUI 里：HID 设备是独占的（hidapi 打开后
 //! 别的进程再开会被拒），GUI 与 MCP 必须有一个独占者。MCP 模式自己开
@@ -455,7 +455,7 @@ fn tools() -> Value {
         },
         {
             "name": "kvm_agent_status",
-            "description": "看被控机 agent（剪贴板直通）是否在线：返回在线台数与最近一次被控机剪贴板。装了 kvm-agent 的被控机，剪贴板是全自动双向同步的，比 HID 逐字打字快且支持中文。",
+            "description": "看被控机 agent（剪贴板直通）是否在线：返回在线台数与最近一次被控机剪贴板。装了 kou-agent 的被控机，剪贴板是全自动双向同步的，比 HID 逐字打字快且支持中文。",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
@@ -799,7 +799,7 @@ pub fn serve() -> Result<()> {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": {
-                    "name": "kvm-card-mini",
+                    "name": "kou",
                     "version": env!("CARGO_PKG_VERSION")
                 },
                 "instructions": "这是 CH582F + MS2131 USB KVM 卡的控制端：能看被控机画面、发键鼠、切 USB、截图。先 kvm_status 确认设备在线。"

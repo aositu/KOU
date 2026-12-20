@@ -850,7 +850,7 @@ pub fn run_core() -> Result<()> {
     sync_web(&hub);
 
     shared.log(format!("核心服务已启动，监听 {}", path.display()));
-    println!("KVM Card Mini 核心服务已启动：{}", path.display());
+    println!("KOU 核心服务已启动：{}", path.display());
     println!("按 Ctrl+C 退出。");
     log::info!("核心服务监听 {}", path.display());
 

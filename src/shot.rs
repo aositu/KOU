@@ -22,7 +22,7 @@ pub struct Shot {
 pub fn save(frame: &Frame, dir: &Path) -> Result<Shot> {
     crate::config::ensure_dir(dir).map_err(|e| anyhow::anyhow!(e))?;
 
-    let stamp = Local::now().format("KVM_%Y-%m-%d_%H-%M-%S").to_string();
+    let stamp = Local::now().format("KOU_%Y-%m-%d_%H-%M-%S").to_string();
     let mut path = dir.join(format!("{stamp}.png"));
     let mut n = 2;
     while path.exists() {

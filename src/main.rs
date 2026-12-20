@@ -1,4 +1,4 @@
-//! KVM Card Mini —— macOS 原生客户端（Rust 重写版）。
+//! KOU —— macOS 原生客户端（Rust 重写版）。
 //!
 //! 对应上游 `ElluIFX/KVM-Card-Mini-PySide6`（web 分支）的 WebUSB 客户端：
 //! 用 CH582F 的 Vendor-Specific 接口发 10 字节报文控制键鼠，用 MS2131 的
@@ -6,13 +6,13 @@
 //! IOKit/libusb + AVFoundation。
 //!
 //! 用法：
-//!   kvm-card-mini             启动图形界面
-//!   kvm-card-mini --probe     命令行自检（USB 描述符、状态应答、切换状态）
-//!   kvm-card-mini --selftest-input 真发一遍键鼠报文
-//!   kvm-card-mini --help      帮助
+//!   kou             启动图形界面
+//!   kou --probe     命令行自检（USB 描述符、状态应答、切换状态）
+//!   kou --selftest-input 真发一遍键鼠报文
+//!   kou --help      帮助
 
 // 核心逻辑都在 lib（src/lib.rs）里，这里只保留桌面入口。
-use kvm_card_mini::{app, audio, config, mcp, record, shot, usb, video};
+use kou::{app, audio, config, mcp, record, shot, usb, video};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,14 +24,14 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use egui_glow::glow;
 use winit::window::WindowId;
 
-const APP_TITLE: &str = "KVM Card Mini";
+const APP_TITLE: &str = "KOU";
 
 /// `--net-diag`：把本机每块网卡的地址逐个真连一次网页服务。
 ///
 /// 用户的典型现场：机器上挂着以太网 + EasyTier + 某 VPN 的 utun，浏览器打开
 /// "app 显示的那个链接"却不通。这里一条一条打印通/不通，省得来回猜。
 /// 中转接口地址（本机回环 + token）。
-fn clip_bridge_url(cfg: &kvm_card_mini::config::Config) -> String {
+fn clip_bridge_url(cfg: &kou::config::Config) -> String {
     format!(
         "http://127.0.0.1:{}/api/clip?t={}",
         cfg.web_port, cfg.web_token
@@ -40,9 +40,9 @@ fn clip_bridge_url(cfg: &kvm_card_mini::config::Config) -> String {
 
 /// `--clip-get`：把被控机经中转页上传的剪贴板取回，写进本机系统剪贴板。
 fn clip_get() -> Result<()> {
-    let cfg = kvm_card_mini::config::Config::load();
+    let cfg = kou::config::Config::load();
     let url = clip_bridge_url(&cfg);
-    let body = kvm_card_mini::netinfo::http_request("GET", &url, &cfg.web_token, None)
+    let body = kou::netinfo::http_request("GET", &url, &cfg.web_token, None)
         .map_err(|e| anyhow::anyhow!("{e}（浏览器访问没开？先启动客户端并在侧栏打开『远程访问』）"))?;
     let text = serde_json::from_str::<serde_json::Value>(&body)
         .ok()
@@ -53,7 +53,7 @@ fn clip_get() -> Result<()> {
         return Ok(());
     }
     let n = text.chars().count();
-    if kvm_card_mini::clipboard::write(&text) {
+    if kou::clipboard::write(&text) {
         println!("已取回 {n} 字，并写进系统剪贴板。");
     } else {
         println!("已取回 {n} 字，但写系统剪贴板失败。");
@@ -63,32 +63,32 @@ fn clip_get() -> Result<()> {
 
 /// `--clip-put`：把本机系统剪贴板放进中转槽，等被控机在 /clip 页面取走。
 fn clip_put() -> Result<()> {
-    let cfg = kvm_card_mini::config::Config::load();
-    let text = kvm_card_mini::clipboard::read().unwrap_or_default();
+    let cfg = kou::config::Config::load();
+    let text = kou::clipboard::read().unwrap_or_default();
     if text.is_empty() {
         println!("系统剪贴板是空的。");
         return Ok(());
     }
     let url = clip_bridge_url(&cfg);
     let n = text.chars().count();
-    kvm_card_mini::netinfo::http_request("POST", &url, &cfg.web_token, Some(&text))
+    kou::netinfo::http_request("POST", &url, &cfg.web_token, Some(&text))
         .map_err(|e| anyhow::anyhow!("{e}（浏览器访问没开？）"))?;
     println!("已放进中转槽（{n} 字）。");
     Ok(())
 }
 
 fn net_diag() -> Result<()> {
-    let cfg = kvm_card_mini::config::Config::load();
+    let cfg = kou::config::Config::load();
     let port = cfg.web_port;
     let token = cfg.web_token.clone();
     println!("网页服务端口：{port}（token 长度 {}）", token.len());
-    let addrs = kvm_card_mini::netinfo::ipv4_addrs();
+    let addrs = kou::netinfo::ipv4_addrs();
     if addrs.is_empty() {
         println!("没有找到任何 IPv4 地址");
         return Ok(());
     }
     for a in &addrs {
-        let r = kvm_card_mini::netinfo::probe(&a.ip.to_string(), port, &token);
+        let r = kou::netinfo::probe(&a.ip.to_string(), port, &token);
         println!("  {:<16} {:<18} {}", a.ip.to_string(), a.label(), r.text());
         if a.is_tunnel() && !r.ok() {
             println!(
@@ -96,7 +96,7 @@ fn net_diag() -> Result<()> {
             );
         }
     }
-    if let Some(best) = kvm_card_mini::netinfo::best_lan_ip() {
+    if let Some(best) = kou::netinfo::best_lan_ip() {
         println!("
 建议分享的链接：http://{best}:{port}/?t={token}");
     }
@@ -111,10 +111,10 @@ fn main() -> Result<()> {
         return usb::probe();
     }
     if args.iter().any(|a| a == "--core") {
-        return kvm_card_mini::bus::run_core();
+        return kou::bus::run_core();
     }
     if args.iter().any(|a| a == "--stop-core") {
-        kvm_card_mini::bus::stop_core()?;
+        kou::bus::stop_core()?;
         println!("核心服务已停止。");
         return Ok(());
     }
@@ -191,7 +191,7 @@ fn run_web(args: &[String]) -> Result<()> {
     }
 
     if standalone {
-        if kvm_card_mini::bus::core_running() {
+        if kou::bus::core_running() {
             anyhow::bail!(
                 "核心服务正在运行，它已经持有了 KVM 卡。\n\
                  --standalone 会再抢一次设备，必然失败（IOKit 独占，0xE00002C5）。\n\
@@ -202,7 +202,7 @@ fn run_web(args: &[String]) -> Result<()> {
                 std::env::args().next().unwrap_or_default()
             );
         }
-        return kvm_card_mini::web::serve(kvm_card_mini::web::WebOptions { host, port, token });
+        return kou::web::serve(kou::web::WebOptions { host, port, token });
     }
 
     // 默认路径：让核心服务来监听
@@ -216,7 +216,7 @@ fn run_web(args: &[String]) -> Result<()> {
             // 核心服务都拉不起来，才回落到"自己持卡"，并把原因说清楚
             eprintln!("核心服务不可用：{e:#}");
             eprintln!("改为本进程直接持卡监听（同一时间只能有一个进程用卡）。");
-            kvm_card_mini::web::serve(kvm_card_mini::web::WebOptions { host, port, token })
+            kou::web::serve(kou::web::WebOptions { host, port, token })
         }
     }
 }
@@ -227,7 +227,7 @@ fn run_web(args: &[String]) -> Result<()> {
 /// `web restart` 会重读配置再对齐监听。命令行显式给的参数就落进配置，
 /// 桌面端「远程访问（浏览器）」面板也会同步显示成打开状态。
 fn web_via_core(host: &str, port: u16, token: &str) -> Result<String> {
-    use kvm_card_mini::{bus, config::Config, web};
+    use kou::{bus, config::Config, web};
 
     if !bus::core_running() {
         let _ = bus::spawn_core();
@@ -316,7 +316,7 @@ fn probe_http(port: u16, token: &str) -> std::result::Result<bool, String> {
     }
 }
 
-/// 日志同时写 stderr 和 `~/Library/Logs/KVM Card Mini.log`。
+/// 日志同时写 stderr 和 `~/Library/Logs/KOU.log`。
 /// 从 Finder 双击 .app 启动时没有终端，日志文件是唯一能看到现场的地方。
 fn init_logging() {
     struct Tee {
@@ -344,7 +344,7 @@ fn init_logging() {
     }
 
     let path = std::env::var_os("HOME")
-        .map(|h| std::path::PathBuf::from(h).join("Library/Logs/KVM Card Mini.log"));
+        .map(|h| std::path::PathBuf::from(h).join("Library/Logs/KOU.log"));
     let file = path.and_then(|p| {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -397,7 +397,7 @@ fn print_help() {
 
 首次使用注意:
   1. 摄像头权限只对 .app 包生效；用 `cargo run` 直接跑会被 TCC 拒绝。
-     请用 scripts/bundle.sh 生成 KVM Card Mini.app，从那里启动。
+     请用 scripts/bundle.sh 生成 KOU.app，从那里启动。
   2. 同一张 KVM 卡同一时间只能被一个进程持有（macOS IOKit 独占，
      报 0xE00002C5 / exclusive access 就是这个原因）。
      桌面端、网页、MCP 共用同一个「核心服务」，所以正常用法是：
@@ -406,15 +406,15 @@ fn print_help() {
         ver = env!("CARGO_PKG_VERSION"),
         bin = std::env::args()
             .next()
-            .unwrap_or_else(|| "kvm-card-mini".into()),
+            .unwrap_or_else(|| "kou".into()),
     );
 }
 
 /// `--record-test <秒>`：录一段视频，验证 AVAssetWriter 通路。
 fn record_test(secs: u64) -> Result<()> {
-    // 对照实验：KVM_REC_TEST_THREAD=1 时在子线程里跑，
+    // 对照实验：KOU_REC_TEST_THREAD=1 时在子线程里跑，
     // 用来验证「录制是否只能在有 runloop 的线程上跑」。
-    if std::env::var("KVM_REC_TEST_THREAD").is_ok() {
+    if std::env::var("KOU_REC_TEST_THREAD").is_ok() {
         let h = std::thread::Builder::new()
             .name("rec-test".into())
             .spawn(move || record_test_body(secs))?;
@@ -808,8 +808,8 @@ impl ApplicationHandler<KvmEvent> for KvmApp {
             );
         }
         gl_window.window().set_visible(true);
-        // 调试/自动化用：KVM_CARD_MINI_FS=1 启动即全屏（远程盯屏、无键盘环境验证用）
-        if std::env::var("KVM_CARD_MINI_FS").is_ok() {
+        // 调试/自动化用：KOU_FS=1 启动即全屏（远程盯屏、无键盘环境验证用）
+        if std::env::var("KOU_FS").is_ok() {
             state.toggle_fullscreen(gl_window.window());
         }
         self.egui_glow = Some(egui_glow);

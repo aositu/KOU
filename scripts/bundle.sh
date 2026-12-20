@@ -7,8 +7,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-APP_NAME="KVM Card Mini"
-BIN_NAME="kvm-card-mini"
+APP_NAME="KOU"
+BIN_NAME="kou"
 OUT_DIR="${1:-dist}"
 APP="$OUT_DIR/$APP_NAME.app"
 
@@ -21,6 +21,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/fonts"
 
 cp "target/release/$BIN_NAME" "$APP/Contents/MacOS/$BIN_NAME"
 cp resources/Info.plist "$APP/Contents/Info.plist"
+cp resources/Kou.icns "$APP/Contents/Resources/Kou.icns"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 # 内置一份中文字体，换到没有该字体的机器上界面也不会变方框。
@@ -31,7 +32,9 @@ fi
 
 # 签名：有自签证书就用它（TCC 授权绑定 identifier + 证书，重打包不用重新授权）；
 # 没有就退回 ad-hoc（每次重编译 cdhash 变，相机/麦克风权限会重新问）。
-SIGN_ID="${KVM_SIGN_ID:-KVM Card Mini Self Signed}"
+# 证书是 2026-12 用旧名建的（CN=KVM Card Mini Self Signed），沿用它的名字，
+# 换名重签会让 TCC 认定是新 App，相机/麦克风权限要重新授权。
+SIGN_ID="${KOU_SIGN_ID:-KVM Card Mini Self Signed}"
 if security find-identity -v -p codesigning 2>/dev/null | grep -qF "$SIGN_ID"; then
   echo "==> signed with: $SIGN_ID"
   codesign --force --deep --sign "$SIGN_ID" --timestamp=none "$APP" >/dev/null

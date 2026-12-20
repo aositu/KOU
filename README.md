@@ -1,4 +1,9 @@
-# KVM Card Mini · macOS 原生客户端（Rust）
+<p align="center">
+  <img src="assets/logo.png" width="210" alt="KOU">
+</p>
+
+<h1 align="center">KOU</h1>
+<p align="center"><b>KVM over USB</b> · macOS 原生客户端（Rust）</p>
 
 参考 [ElluIFX/KVM-Card-Mini-PySide6](https://github.com/ElluIFX/KVM-Card-Mini-PySide6/tree/web)（`web` 分支）重写的 **macOS 原生**桌面端，替代原来的
 「WebUSB + getUserMedia」网页方案：不用浏览器、不用 Chrome 的 WebUSB 白名单、也不依赖 Android WebView 壳。
@@ -21,8 +26,8 @@
 | USB 切换 | 上位机 / 被控机 / 断电悬空 / 查询 四种状态 |
 | MCU 指示灯 | 写 WS2812B 的 RGB（`0x05`） |
 | 状态位 | 轮询 `0x03`，显示就绪、USB1、USB2、键盘活动、鼠标活动、Num/Caps/Scroll |
-| 截图 | `Cmd/Ctrl+Shift+S`，存 PNG 到截图目录（默认 `~/Pictures/KVM Card Mini`）并复制到剪贴板 |
-| 录制 | H.264 硬编 + AAC 有声，1080p@60 实测零丢帧；`Cmd/Ctrl+Shift+R` 开始/停止，存录制目录（默认 `~/Movies/KVM Card Mini`） |
+| 截图 | `Cmd/Ctrl+Shift+S`，存 PNG 到截图目录（默认 `~/Pictures/KOU`）并复制到剪贴板 |
+| 录制 | H.264 硬编 + AAC 有声，1080p@60 实测零丢帧；`Cmd/Ctrl+Shift+R` 开始/停止，存录制目录（默认 `~/Movies/KOU`） |
 | 声音 | 播放被控机 HDMI 声音（cpal，48 kHz）；录制时同源混流，音画用同一条时间轴 |
 | 全屏 / 日志面板 | `Cmd/Ctrl+Shift+F` 全屏，`Cmd/Ctrl+Shift+L` 调试日志 |
 
@@ -50,8 +55,8 @@ Claude Desktop / 各种 Agent 客户端都能直接接：
 ```json
 {
   "mcpServers": {
-    "kvm-card-mini": {
-      "command": "/Users/<你>/.../dist/KVM Card Mini.app/Contents/MacOS/kvm-card-mini",
+    "kou": {
+      "command": "/Users/<你>/.../dist/KOU.app/Contents/MacOS/kou",
       "args": ["--mcp"]
     }
   }
@@ -79,7 +84,7 @@ Claude Desktop / 各种 Agent 客户端都能直接接：
 
 实测（本机，MCP 客户端驱动）：`initialize` / `tools/list`(12) / `kvm_status`（connected=true、
 mcu.ready=true）/ `kvm_key ctrl+alt+del` / `kvm_mouse_move` / `kvm_devices`（列出 ast-kvm）/
-`kvm_screenshot`（1920×1080 PNG 144 KB，落盘 `~/Pictures/KVM Card Mini`）全部通过。
+`kvm_screenshot`（1920×1080 PNG 144 KB，落盘 `~/Pictures/KOU`）全部通过。
 
 ## 为什么用 hidapi 而不是 libusb
 
@@ -122,7 +127,7 @@ UI 通过 crossbeam channel 发命令，从 `Arc<Shared>` 快照读状态，自�
 
 ```bash
 ./scripts/bundle.sh                 # release 构建 + 组 .app + 拷中文字体 + ad-hoc 签名
-open "dist/KVM Card Mini.app"
+open "dist/KOU.app"
 ```
 
 `cargo run` 也能跑，但**相机权限只对 .app 的责任进程生效**（终端跑的会被 TCC 拒绝或归属终端），
@@ -131,12 +136,12 @@ open "dist/KVM Card Mini.app"
 命令行自检：
 
 ```bash
-./target/release/kvm-card-mini --probe           # 设备信息、HID 报文描述符、状态应答、切换状态
-./target/release/kvm-card-mini --probe-camera    # 列出系统摄像头（只枚举，不打开）
-./target/release/kvm-card-mini --selftest-input  # 真发一遍键鼠报文，确认卡接受写入
+./target/release/kou --probe           # 设备信息、HID 报文描述符、状态应答、切换状态
+./target/release/kou --probe-camera    # 列出系统摄像头（只枚举，不打开）
+./target/release/kou --selftest-input  # 真发一遍键鼠报文，确认卡接受写入
 ```
 
-日志：`~/Library/Logs/KVM Card Mini.log`（同时打到 stderr，界面上 `Cmd/Ctrl+Shift+L` 看实时日志）。
+日志：`~/Library/Logs/KOU.log`（同时打到 stderr，界面上 `Cmd/Ctrl+Shift+L` 看实时日志）。
 
 ## 摄像头格式协商的坑
 
@@ -197,8 +202,8 @@ CH582F 的 HID 复合设备，没有大容量存储描述符，`0x6F` 只是 GPI
 2. **看被控机侧有没有枚举**。键盘/鼠标只在被控机把这对 HID 设备枚举出来之后才能到达；
    HDMI 画面走采集卡，和键鼠链路完全无关，所以「有画面但键鼠没反应」是正常现象，
    先确认 USB2 那个口确实插在被控机上。
-3. **开诊断日志**：`KVM_DEBUG_INPUT=1 ./kvm-card-mini`，日志里会写明每个键是 `转发` 还是 `拦下`（及原因），
-   以及实际发出去的 10 字节报文（十六进制）。日志在 `~/Library/Logs/KVM Card Mini.log`。
+3. **开诊断日志**：`KOU_DEBUG_INPUT=1 ./kou`，日志里会写明每个键是 `转发` 还是 `拦下`（及原因），
+   以及实际发出去的 10 字节报文（十六进制）。日志在 `~/Library/Logs/KOU.log`。
 4. **瞬时按键会被丢**：按下即松开（<5ms）时，被控机（Windows 约 8–10ms 一轮 HID 轮询）读到的是松键帧。
    现在松键会被延后到至少「按键保持」时长（默认 40ms，侧栏可调 5–300ms）再发。
 

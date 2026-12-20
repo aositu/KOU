@@ -1,6 +1,6 @@
 //! 用户配置：截图/录像目录、音频、录制参数。
 //!
-//! 存 `~/Library/Application Support/KVM Card Mini/config.json`。
+//! 存 `~/Library/Application Support/KOU/config.json`。
 //! 读失败或字段缺失一律回落到默认值——配置坏了不能挡住程序启动。
 
 use std::path::{Path, PathBuf};
@@ -70,8 +70,8 @@ impl Default for Config {
     fn default() -> Self {
         let h = home();
         Self {
-            shot_dir: h.join("Pictures").join("KVM Card Mini"),
-            record_dir: h.join("Movies").join("KVM Card Mini"),
+            shot_dir: h.join("Pictures").join("KOU"),
+            record_dir: h.join("Movies").join("KOU"),
             audio_enabled: true,
             audio_device: "ast-kvm".into(),
             audio_volume: 1.0,
@@ -96,15 +96,43 @@ impl Default for Config {
 }
 
 impl Config {
+    /// 配置/套接字所在的目录（`~/Library/Application Support/KOU`）。
+    pub fn dir() -> PathBuf {
+        home().join("Library").join("Application Support").join("KOU")
+    }
+
     pub fn path() -> PathBuf {
-        home()
+        Self::dir().join("config.json")
+    }
+
+    /// 从「KVM Card Mini」时代升上来的老用户：新目录还没有配置时，
+    /// 把旧目录的 config.json 抄一份过来，token、目录、快捷键不用重设。
+    /// 只读旧目录、不删，出问题还能翻回去。
+    pub fn migrate_legacy() {
+        let new_dir = Self::dir();
+        let new_path = new_dir.join("config.json");
+        if new_path.exists() {
+            return;
+        }
+        let old = home()
             .join("Library")
             .join("Application Support")
             .join("KVM Card Mini")
-            .join("config.json")
+            .join("config.json");
+        if !old.exists() {
+            return;
+        }
+        if std::fs::create_dir_all(&new_dir).is_err() {
+            return;
+        }
+        match std::fs::copy(&old, &new_path) {
+            Ok(_) => log::info!("已从旧目录迁入配置：{}", old.display()),
+            Err(e) => log::warn!("迁移旧配置失败：{e}"),
+        }
     }
 
     pub fn load() -> Self {
+        Self::migrate_legacy();
         let path = Self::path();
         match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<Self>(&text) {
@@ -246,7 +274,7 @@ mod tests {
     #[test]
     fn defaults_are_sane() {
         let c = Config::default();
-        assert!(c.shot_dir.ends_with("KVM Card Mini"));
+        assert!(c.shot_dir.ends_with("KOU"));
         assert_eq!(c.record_fps, 30);
         assert!(c.audio_offset_ms >= 0);
     }

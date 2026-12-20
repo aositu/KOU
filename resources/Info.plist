@@ -3,13 +3,15 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>KVM Card Mini</string>
+	<string>KOU</string>
 	<key>CFBundleDisplayName</key>
-	<string>KVM Card Mini</string>
+	<string>KOU</string>
+	<key>CFBundleIconFile</key>
+	<string>Kou</string>
 	<key>CFBundleExecutable</key>
-	<string>kvm-card-mini</string>
+	<string>kou</string>
 	<key>CFBundleIdentifier</key>
-	<string>cc.reo.kvmcardmini</string>
+	<string>cc.reo.kou</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundlePackageType</key>

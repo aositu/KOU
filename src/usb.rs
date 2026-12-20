@@ -50,7 +50,7 @@ impl DeviceEntry {
         let mut parts = vec![self
             .product
             .clone()
-            .unwrap_or_else(|| "KVM Card Mini".into())];
+            .unwrap_or_else(|| "KOU".into())];
         if self.interface >= 0 {
             parts.push(format!("接口 {}", self.interface));
         }
@@ -445,11 +445,11 @@ fn map_open_error(e: &hidapi::HidError) -> anyhow::Error {
         anyhow!(
             "KVM 卡被另一个进程独占了，打不开（{text}）。\n\
              同一张卡同一时间只能有一个进程持有。最常见的情况：\n\
-             · 桌面端（KVM Card Mini.app）正在运行 —— 网页访问请在桌面端左侧栏\
+             · 桌面端（KOU.app）正在运行 —— 网页访问请在桌面端左侧栏\
               「远程访问（浏览器）」里打开，这样桌面端和浏览器共用同一个核心服务；\n\
              · 另开了一个 --web --standalone / --mcp 进程 —— 先退掉它；\n\
-             · 旧版进程没退干净 —— 执行 `pkill -f kvm-card-mini` 后重试。\n\
-             查当前是谁持卡：`lsof | grep -i KVM` 或活动监视器里搜 kvm-card-mini。"
+             · 旧版进程没退干净 —— 执行 `pkill -f kou` 后重试。\n\
+             查当前是谁持卡：`lsof | grep -i KVM` 或活动监视器里搜 kou。"
         )
     } else {
         anyhow!(
@@ -479,7 +479,7 @@ fn service_loop(rx: Receiver<Msg>, shared: Arc<Shared>) {
                         .devices()
                         .first()
                         .map(|e| e.label())
-                        .unwrap_or_else(|| "KVM Card Mini".into());
+                        .unwrap_or_else(|| "KOU".into());
                     shared.log(format!(
                         "已连接 {label}（VID:PID = {VENDOR_ID:04X}:{PRODUCT_ID:04X}，HID 通道）"
                     ));
@@ -563,9 +563,9 @@ fn service_loop(rx: Receiver<Msg>, shared: Arc<Shared>) {
                         shared.connected.store(false, Ordering::Relaxed);
                     } else {
                         shared.packets_sent.fetch_add(1, Ordering::Relaxed);
-                        // 诊断开关：KVM_DEBUG_INPUT=1 时把键盘报文原样打进日志，
+                        // 诊断开关：KOU_DEBUG_INPUT=1 时把键盘报文原样打进日志，
                         // 用来判断「报文发对了但被控机没吃到」还是「报文本身不对」。
-                        if std::env::var_os("KVM_DEBUG_INPUT").is_some() {
+                        if std::env::var_os("KOU_DEBUG_INPUT").is_some() {
                             static PKT_DIAG: std::sync::atomic::AtomicU64 =
                                 std::sync::atomic::AtomicU64::new(0);
                             if p[0] == 0x01 && PKT_DIAG.fetch_add(1, Ordering::Relaxed) < 200 {
@@ -631,7 +631,7 @@ fn query_switch(dev: &HidDevice, buf: &mut [u8; 64], shared: &Arc<Shared>) -> Re
 
 /// 命令行自检：把能查到的硬件信息全部打出来，方便排查环境问题。
 pub fn probe() -> Result<()> {
-    println!("== KVM Card Mini 自检 ==");
+    println!("== KOU 自检 ==");
     let api = HidApi::new().context("无法初始化 HID 子系统（hidapi）")?;
 
     let mut matched = false;
@@ -807,9 +807,9 @@ pub enum Service {
 impl Service {
     /// 优先连核心服务；没有就把核心服务拉起来；都失败才自己持卡。
     ///
-    /// 设 `KVM_CARD_MINI_NO_CORE=1` 可强制单机模式（老行为）。
+    /// 设 `KOU_NO_CORE=1` 可强制单机模式（老行为）。
     pub fn open(shared: Arc<Shared>, notify: crate::video::Notify) -> Result<Self> {
-        if std::env::var("KVM_CARD_MINI_NO_CORE").is_err() {
+        if std::env::var("KOU_NO_CORE").is_err() {
             if let Some(client) =
                 crate::bus::BusClient::connect(Arc::clone(&shared), notify.clone())?
             {

@@ -1,7 +1,7 @@
-//! 网页入口：`kvm-card-mini --web --port 7788 [--host 127.0.0.1] [--token xxx]`
+//! 网页入口：`kou --web --port 7788 [--host 127.0.0.1] [--token xxx]`
 //!
 //! 目标形态是「一份二进制、多种入口」：桌面 GUI（默认）、网页服务（`--web`）、
-//! MCP（`--mcp`）。三者共用 `kvm_card_mini` 的核心逻辑。
+//! MCP（`--mcp`）。三者共用 `kou` 的核心逻辑。
 //!
 //! 当前实现的是**骨架**：
 //! - 启动 HID 服务并自动连接
@@ -521,7 +521,7 @@ async fn api_status(
     // 暂时按平台猜档位：macOS 有 VideoToolbox，其它先按 lite 处理
     let profile = if cfg!(target_os = "macos") { "full" } else { "lite" };
     let body = json!({
-        "app": "KVM Card Mini",
+        "app": "KOU",
         "version": env!("CARGO_PKG_VERSION"),
         "mode": "web",
         "profile": profile,
@@ -613,7 +613,7 @@ async fn api_record(
 const CLIP_PAGE: &str = r##"<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>KVM Card Mini · 剪贴板中转</title>
+<title>KOU · 剪贴板中转</title>
 <style>
   :root { color-scheme: dark; }
   body { margin:0; background:#101216; color:#dde3ea;
@@ -679,7 +679,7 @@ document.getElementById('copy').onclick = async () => {
 const PAGE: &str = r##"<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>KVM Card Mini · Web</title>
+<title>KOU · Web</title>
 <style>
   :root { color-scheme: dark; }
   body { margin:0; background:#101216; color:#dde3ea;
@@ -837,7 +837,7 @@ async function agRefresh() {
     const peers = j.peers || [];
     if (!j.on) { agStat.textContent = '不可用'; return; }
     if (!peers.length) {
-      agStat.textContent = '等待被控机接入（在被控机运行 kvm-agent --host <本机IP> --port 7799 --token ' + token + '）';
+      agStat.textContent = '等待被控机接入（在被控机运行 kou-agent --host <本机IP> --port 7799 --token ' + token + '）';
       return;
     }
     agStat.textContent = '已连接 ' + peers.map(p => p.name + '（' + p.os + '）').join('、') +

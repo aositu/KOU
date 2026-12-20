@@ -729,11 +729,11 @@ impl App {
     }
 
     pub fn on_key(&mut self, code: KeyCode, pressed: bool, repeat: bool) {
-        // 诊断用（KVM_DEBUG_INPUT=1 才开）：键盘“没反应”时，先分清是
+        // 诊断用（KOU_DEBUG_INPUT=1 才开）：键盘“没反应”时，先分清是
         // 事件没到、还是被我们自己挡了。只打前若干条，避免日志被刷爆。
         static KEY_DIAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = KEY_DIAG.fetch_add(1, Ordering::Relaxed);
-        if n < 200 && std::env::var_os("KVM_DEBUG_INPUT").is_some() {
+        if n < 200 && std::env::var_os("KOU_DEBUG_INPUT").is_some() {
             self.shared.log(format!(
                 "键事件 {code:?} pressed={pressed} repeat={repeat} 连接={} 透传={} 侧栏占键盘={} → {}",
                 self.connected(),
@@ -2293,7 +2293,7 @@ impl App {
         );
         if !bus {
             resp.clone().on_hover_text(
-                "浏览器访问由核心服务托管；当前是单机模式（KVM_CARD_MINI_NO_CORE）",
+                "浏览器访问由核心服务托管；当前是单机模式（KOU_NO_CORE）",
             );
         }
         if resp.changed() {
@@ -2458,9 +2458,9 @@ impl App {
         );
         let exe = std::env::current_exe()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "/Applications/KVM Card Mini.app/Contents/MacOS/kvm-card-mini".into());
+            .unwrap_or_else(|_| "/Applications/KOU.app/Contents/MacOS/kou".into());
         let cfg_json = format!(
-            "{{\n  \"mcpServers\": {{\n    \"kvm-card-mini\": {{\n      \"command\": \"{exe}\",\n      \"args\": [\"--mcp\"]\n    }}\n  }}\n}}"
+            "{{\n  \"mcpServers\": {{\n    \"kou\": {{\n      \"command\": \"{exe}\",\n      \"args\": [\"--mcp\"]\n    }}\n  }}\n}}"
         );
         let mut shown = cfg_json.clone();
         ui.add(

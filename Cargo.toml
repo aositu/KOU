@@ -1,8 +1,8 @@
 [package]
-name = "kvm-card-mini"
+name = "kou"
 version = "0.1.0"
 edition = "2021"
-description = "macOS native client for the CH582F + MS2131 USB KVM (KVM Card Mini)"
+description = "KOU — KVM over USB. Native macOS client (Rust) for the CH582F HID + MS2131 UVC KVM card."
 license = "MIT"
 
 [dependencies]
@@ -33,7 +33,7 @@ lto = "thin"
 codegen-units = 1
 
 [lib]
-name = "kvm_card_mini"
+name = "kou"
 path = "src/lib.rs"
 
 # macOS 专属（AVFoundation 录像 + ObjC 桥接），别的平台不编进去

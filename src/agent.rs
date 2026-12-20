@@ -15,7 +15,7 @@
 //! 客户端 → 服务端  {"ev":"pong"}
 //! ```
 //!
-//! 客户端程序是同一个 crate 的另一个 bin：`cargo build --release --bin kvm-agent`。
+//! 客户端程序是同一个 crate 的另一个 bin：`cargo build --release --bin kou-agent`。
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -120,7 +120,7 @@ impl AgentHub {
     pub fn start(self: &Arc<Self>) {
         let hub = Arc::clone(self);
         std::thread::Builder::new()
-            .name("kvm-agent-listen".into())
+            .name("kou-agent-listen".into())
             .spawn(move || {
                 let listener = match TcpListener::bind(("0.0.0.0", hub.port)) {
                     Ok(l) => l,
@@ -137,7 +137,7 @@ impl AgentHub {
                 for stream in listener.incoming().flatten() {
                     let hub = Arc::clone(&hub);
                     std::thread::Builder::new()
-                        .name("kvm-agent-peer".into())
+                        .name("kou-agent-peer".into())
                         .spawn(move || hub.serve(stream))
                         .ok();
                 }
@@ -211,7 +211,7 @@ impl AgentHub {
         // —— 发送线程：把队列里的命令写回去 ——
         let mut writer = stream_writer(&stream);
         let write_thread = std::thread::Builder::new()
-            .name("kvm-agent-tx".into())
+            .name("kou-agent-tx".into())
             .spawn(move || {
                 for msg in rx {
                     if writeln!(writer, "{msg}").is_err() || writer.flush().is_err() {
@@ -302,7 +302,7 @@ impl AgentHub {
     pub fn spawn_auto_sync(self: &Arc<Self>) {
         let hub = Arc::clone(self);
         std::thread::Builder::new()
-            .name("kvm-agent-clipwatch".into())
+            .name("kou-agent-clipwatch".into())
             .spawn(move || {
                 let mut last = String::new();
                 let mut tick = 0u32;
@@ -357,5 +357,5 @@ fn now() -> f64 {
 
 /// 生成被控机上要运行的命令（UI/网页直接复制给用户）。
 pub fn client_command(host: &str, port: u16, token: &str) -> String {
-    format!("kvm-agent --host {host} --port {port} --token {token}")
+    format!("kou-agent --host {host} --port {port} --token {token}")
 }
