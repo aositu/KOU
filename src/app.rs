@@ -340,6 +340,9 @@ pub struct App {
     fs_probe_seen: u64,
     /// `--send <文件>` 启动时丢进待发清单的文件（命令行直发，也方便自动化测试）
     fs_autosend: Vec<std::path::PathBuf>,
+    /// 两栏的搜索框（按名字过滤当前目录）
+    fs_local_filter: String,
+    fs_remote_filter: String,
     rgb: [u8; 3],
     show_log: bool,
     fullscreen: bool,
@@ -470,6 +473,8 @@ impl App {
             fs_queue: Vec::new(),
             fs_probing: None,
             fs_probe_seen: 0,
+            fs_local_filter: String::new(),
+            fs_remote_filter: String::new(),
             fs_autosend: std::env::args()
                 .collect::<Vec<String>>()
                 .windows(2)
@@ -2698,6 +2703,8 @@ impl App {
         let rentries = self.fs_list.as_ref().map(|l| l.entries.clone()).unwrap_or_default();
         let mut rsel = self.fs_sel.clone();
         let mut newdir = self.fs_newdir.clone();
+        let mut lfilter = self.fs_local_filter.clone();
+        let mut rfilter = self.fs_remote_filter.clone();
         let mut rename_buf = self.fs_rename.as_ref().map(|r| r.1.clone()).unwrap_or_default();
         let renaming = self.fs_rename.as_ref().map(|r| r.0.clone());
         let rerr = self.fs_err.clone();
@@ -2738,12 +2745,26 @@ impl App {
                 }
             });
             ui.label(RichText::new(&lpath).size(9.5).color(pal().dim));
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut lfilter)
+                        .hint_text("搜索文件名…")
+                        .desired_width(140.0),
+                );
+                if !lfilter.is_empty() && ui.small_button("×").clicked() {
+                    lfilter.clear();
+                }
+            });
+            let lq = lfilter.trim().to_lowercase();
             egui::ScrollArea::vertical()
                 .id_salt("kou-fs-local-list")
                 .max_height(160.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for (name, dir, size) in &lentries {
+                        if !lq.is_empty() && !name.to_lowercase().contains(&lq) {
+                            continue;
+                        }
                         let text = if *dir {
                             format!("{name}/")
                         } else {
@@ -2764,6 +2785,9 @@ impl App {
                                 lsel = Some(name.clone());
                             }
                         }
+                    }
+                    if !lq.is_empty() && !lentries.iter().any(|(n, _, _)| n.to_lowercase().contains(&lq)) {
+                        ui.label(RichText::new("没有匹配项").size(10.0).color(pal().dim));
                     }
                 });
             ui.horizontal(|ui| {
@@ -2802,6 +2826,17 @@ impl App {
                 }
             });
             ui.label(RichText::new(&rpath).size(9.5).color(pal().dim));
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut rfilter)
+                        .hint_text("搜索文件名…")
+                        .desired_width(140.0),
+                );
+                if !rfilter.is_empty() && ui.small_button("×").clicked() {
+                    rfilter.clear();
+                }
+            });
+            let rq = rfilter.trim().to_lowercase();
             if let Some(e) = &rerr {
                 ui.label(RichText::new(e).size(9.5).color(pal().warn));
             }
@@ -2814,6 +2849,9 @@ impl App {
                         ui.label(RichText::new("空目录（或还没连上被控机）").size(10.0).color(pal().dim));
                     }
                     for ent in &rentries {
+                        if !rq.is_empty() && !ent.name.to_lowercase().contains(&rq) {
+                            continue;
+                        }
                         let text = if ent.dir {
                             format!("{}/", ent.name)
                         } else {
@@ -2834,6 +2872,9 @@ impl App {
                                 take_one = Some(ent.name.clone());
                             }
                         }
+                    }
+                    if !rq.is_empty() && !rentries.iter().any(|e| e.name.to_lowercase().contains(&rq)) {
+                        ui.label(RichText::new("没有匹配项").size(10.0).color(pal().dim));
                     }
                 });
             ui.horizontal(|ui| {
@@ -3043,6 +3084,8 @@ impl App {
         self.fs_local_sel = lsel;
         self.fs_sel = rsel;
         self.fs_newdir = newdir;
+        self.fs_local_filter = lfilter;
+        self.fs_remote_filter = rfilter;
 
         if let Some(p) = go_local {
             self.fs_local_path = p;
