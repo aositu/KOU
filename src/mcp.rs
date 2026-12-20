@@ -454,6 +454,11 @@ fn tools() -> Value {
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
+            "name": "kvm_agent_status",
+            "description": "看被控机 agent（剪贴板直通）是否在线：返回在线台数与最近一次被控机剪贴板。装了 kvm-agent 的被控机，剪贴板是全自动双向同步的，比 HID 逐字打字快且支持中文。",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
             "name": "kvm_clip_put",
             "description": "把文本放进剪贴板中转槽，被控机在浏览器 /clip 页面点「取回主控剪贴板」即可粘贴使用（不受 HID 只能打 ASCII 的限制，支持中文/emoji）。",
             "inputSchema": {
@@ -614,22 +619,63 @@ fn call_tool(srv: &mut Server, name: &str, args: &Value) -> Result<(String, Opti
         }
         "kvm_clip_get" => {
             let cfg = crate::config::Config::load();
+            let base = format!("http://127.0.0.1:{}", cfg.web_port);
+
+            // 1) 有 agent 在线就直接用它缓存的那份（最实时、无需被控机开浏览器）
+            let mut via = "bridge";
+            let mut text = String::new();
+            if let Ok(body) = crate::netinfo::http_request(
+                "GET",
+                &format!("{base}/api/agent?t={}", cfg.web_token),
+                &cfg.web_token,
+                None,
+            ) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                    let peers = v["peers"].as_array().map(|a| a.len()).unwrap_or(0);
+                    let last = v["last_from_target"].as_str().unwrap_or("").to_string();
+                    if peers > 0 && !last.is_empty() {
+                        text = last;
+                        via = "agent";
+                    }
+                }
+            }
+
+            // 2) 没有 agent 就退回中转槽
+            if text.is_empty() {
+                let body = crate::netinfo::http_request(
+                    "GET",
+                    &format!("{base}/api/clip?t={}", cfg.web_token),
+                    &cfg.web_token,
+                    None,
+                )
+                .map_err(|e| anyhow!("{e}（浏览器访问没开？）"))?;
+                text = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["text"].as_str().map(|s| s.to_string()))
+                    .unwrap_or_default();
+            }
+
+            let wrote = !text.is_empty() && crate::clipboard::write(&text);
+            Ok((
+                json!({
+                    "text": text,
+                    "chars": text.chars().count(),
+                    "wrote_system_clipboard": wrote,
+                    "via": via,
+                })
+                .to_string(),
+                None,
+            ))
+        }
+        "kvm_agent_status" => {
+            let cfg = crate::config::Config::load();
             let url = format!(
-                "http://127.0.0.1:{}/api/clip?t={}",
+                "http://127.0.0.1:{}/api/agent?t={}",
                 cfg.web_port, cfg.web_token
             );
             let body = crate::netinfo::http_request("GET", &url, &cfg.web_token, None)
                 .map_err(|e| anyhow!("{e}（浏览器访问没开？）"))?;
-            let text = serde_json::from_str::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| v["text"].as_str().map(|s| s.to_string()))
-                .unwrap_or_default();
-            let wrote = !text.is_empty() && crate::clipboard::write(&text);
-            Ok((
-                json!({ "text": text, "chars": text.chars().count(), "wrote_system_clipboard": wrote })
-                    .to_string(),
-                None,
-            ))
+            Ok((body, None))
         }
         "kvm_clip_put" => {
             let text = args

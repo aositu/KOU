@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use axum::body::Body;
+use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -139,6 +140,8 @@ struct AppState {
     clip: Arc<Mutex<String>>,
     /// 核心服务内嵌时：换分辨率的入口（采集监督线程的收件箱）。
     vid_tx: Option<crossbeam_channel::Sender<Option<(u32, u32)>>>,
+    /// 核心服务内嵌时：被控机 agent 会话（双向剪贴板直通）。
+    agent: Option<std::sync::Arc<crate::agent::AgentHub>>,
 }
 
 /// 在本进程里起一个网页服务（核心服务用）。
@@ -150,6 +153,7 @@ pub fn start(
     opts: WebOptions,
     record: Option<crate::bus::RecordCtl>,
     vid_tx: Option<crossbeam_channel::Sender<Option<(u32, u32)>>>,
+    agent: Option<std::sync::Arc<crate::agent::AgentHub>>,
 ) -> Result<WebHandle> {
     let addr: SocketAddr = format!("{}:{}", opts.host, opts.port)
         .parse()
@@ -172,6 +176,7 @@ pub fn start(
         last_hit: Arc::clone(&last_hit),
         clip: Arc::new(Mutex::new(String::new())),
         vid_tx,
+        agent: agent.clone(),
     });
     let app = build_app(Arc::clone(&state));
 
@@ -236,6 +241,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/record", get(api_record))
         .route("/api/video", get(api_video))
         .route("/api/clip", get(api_clip_get).post(api_clip_post))
+        .route("/api/agent", get(api_agent_get).post(api_agent_post))
         .route("/clip", get(clip_page))
         .with_state(state)
 }
@@ -273,6 +279,7 @@ async fn run_standalone(opts: WebOptions) -> Result<()> {
         last_hit: Arc::new(Mutex::new(None)),
         clip: Arc::new(Mutex::new(String::new())),
         vid_tx: None,
+        agent: None,
     });
 
     let app = Router::new()
@@ -392,6 +399,57 @@ async fn api_video(
 }
 
 /// 取中转槽里的剪贴板文本。
+async fn api_agent_get(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    match &st.agent {
+        Some(a) => {
+            let i = a.info();
+            Json(json!({
+                "on": i.on,
+                "port": i.port,
+                "auto_sync": i.auto_sync,
+                "peers": i.peers.iter().map(|p| json!({
+                    "name": p.name, "os": p.os, "addr": p.addr,
+                    "clips_in": p.clips_in, "clips_out": p.clips_out,
+                })).collect::<Vec<_>>(),
+                "last_from_target": i.last_from_target,
+            }))
+        }
+        None => Json(json!({"on": false, "peers": [], "error": "只有核心服务内嵌网页时才可用"})),
+    }
+}
+
+async fn api_agent_post(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    body: String,
+) -> impl IntoResponse {
+    let Some(a) = st.agent.clone() else {
+        return Json(json!({"ok": false, "error": "agent 会话不可用"}));
+    };
+    match q.get("action").map(|s| s.as_str()).unwrap_or("status") {
+        "push" => {
+            let text = if body.trim().is_empty() {
+                st.clip.lock().map(|g| g.clone()).unwrap_or_default()
+            } else {
+                body
+            };
+            let n = a.push_clip(&text);
+            Json(json!({"ok": n > 0, "peers": n, "chars": text.chars().count()}))
+        }
+        "pull" => {
+            let text = a.info().last_from_target;
+            let ok = !text.is_empty() && crate::clipboard::write(&text);
+            Json(json!({"ok": ok, "text": text}))
+        }
+        "auto" => {
+            let on = q.get("on").map(|v| v == "1" || v == "true").unwrap_or(true);
+            a.set_auto_sync(on);
+            Json(json!({"ok": true, "auto_sync": on}))
+        }
+        _ => Json(json!({"ok": true})),
+    }
+}
+
 async fn api_clip_get(
     State(st): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
@@ -680,6 +738,13 @@ const PAGE: &str = r##"<!doctype html>
     <div class="kv"><span>LED</span><b id="s-leds">—</b></div>
   </div>
   <div class="card"><h3>设备</h3><div id="devs" class="kv" style="display:block">—</div></div>
+  <div class="card"><h3>被控机直通（agent）</h3>
+    <div class="kv" id="agstat" style="display:block">—</div>
+    <div class="row">
+      <button id="agpush">把中转内容直发被控机</button>
+      <button id="agpull">从被控机取回</button>
+    </div>
+  </div>
   <div class="card"><h3>剪贴板中转</h3>
     <div class="kv" style="display:block; color:#8a9099; font-size:11px; margin-bottom:6px">
       被控机在自己浏览器打开 <a id="cliplink" href="/clip" target="_blank" style="color:#4cc2a0">/clip</a>，
@@ -763,6 +828,36 @@ document.getElementById('clip-copy').onclick = async () => {
   } catch (e) { resMsg.textContent = '复制失败：' + e.message; }
 };
 clipGet();
+
+// —— 被控机 agent 直通 ——
+const agStat = document.getElementById('agstat');
+async function agRefresh() {
+  try {
+    const j = await api('/api/agent');
+    const peers = j.peers || [];
+    if (!j.on) { agStat.textContent = '不可用'; return; }
+    if (!peers.length) {
+      agStat.textContent = '等待被控机接入（在被控机运行 kvm-agent --host <本机IP> --port 7799 --token ' + token + '）';
+      return;
+    }
+    agStat.textContent = '已连接 ' + peers.map(p => p.name + '（' + p.os + '）').join('、') +
+      ' · 自动同步 ' + (j.auto_sync ? '开' : '关') +
+      (j.last_from_target ? ' · 最近一条 ' + j.last_from_target.length + ' 字' : '');
+  } catch (e) { agStat.textContent = '查询失败：' + e.message; }
+}
+document.getElementById('agpush').onclick = async () => {
+  const r = await fetch('/api/agent?action=push' + (token ? '&t=' + encodeURIComponent(token) : ''),
+    { method:'POST', headers:{'Content-Type':'text/plain'}, body: clipBox.value });
+  const j = await r.json();
+  resMsg.textContent = j.ok ? ('已直发 ' + j.chars + ' 字给 ' + j.peers + ' 台') : '直发失败：' + (j.error || '没有 agent 在线');
+};
+document.getElementById('agpull').onclick = async () => {
+  const r = await fetch('/api/agent?action=pull' + (token ? '&t=' + encodeURIComponent(token) : ''), { method:'POST' });
+  const j = await r.json();
+  if (j.text) { clipBox.value = j.text; resMsg.textContent = '已取回 ' + j.text.length + ' 字'; }
+  else { resMsg.textContent = '取回失败：' + (j.error || '被控机还没上报过'); }
+};
+agRefresh(); setInterval(agRefresh, 3000);
 
 tick(); setInterval(tick, 1000);
 </script>

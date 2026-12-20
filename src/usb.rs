@@ -116,6 +116,27 @@ impl Default for RecordInfo {
     }
 }
 
+/// 一台已连上的被控机（UI 展示用）。
+#[derive(Clone, Debug, Default)]
+pub struct AgentPeer {
+    pub name: String,
+    pub os: String,
+    pub addr: String,
+    pub clips_in: u64,
+    pub clips_out: u64,
+}
+
+/// 被控机 agent 会话状态（核心服务广播）。
+#[derive(Clone, Debug, Default)]
+pub struct AgentState {
+    pub on: bool,
+    pub port: u16,
+    pub auto_sync: bool,
+    pub peers: Vec<AgentPeer>,
+    pub last_from_target: String,
+    pub error: Option<String>,
+}
+
 pub struct Shared {
     pub connected: AtomicBool,
     pub status: Mutex<Option<StatusReport>>,
@@ -132,6 +153,8 @@ pub struct Shared {
     pub web: Mutex<Option<WebInfo>>,
     /// 录制状态（核心服务广播下来）。
     pub record: Mutex<Option<RecordInfo>>,
+    /// 被控机 agent 状态（核心服务广播下来）。
+    pub agent: Mutex<Option<AgentState>>,
     notify: Notify,
 }
 
@@ -149,8 +172,14 @@ impl Shared {
             devices_version: AtomicU64::new(0),
             web: Mutex::new(None),
             record: Mutex::new(None),
+            agent: Mutex::new(None),
             notify,
         }
+    }
+
+    /// 被控机 agent 状态快照。
+    pub fn agent_info(&self) -> Option<AgentState> {
+        self.agent.lock().ok().and_then(|g| g.clone())
     }
 
     /// 网页服务状态快照。
@@ -798,6 +827,17 @@ impl Service {
             }
         }
         Ok(Service::Local(UsbService::start(shared)?))
+    }
+
+    /// 被控机 agent 指令（只有走核心服务时才有意义）。
+    pub fn agent_cmd(&self, action: &str, text: Option<&str>, auto: Option<bool>) -> bool {
+        match self {
+            Service::Bus(b) => {
+                b.agent_cmd(action, text, auto);
+                true
+            }
+            Service::Local(_) => false,
+        }
     }
 
     pub fn is_bus(&self) -> bool {

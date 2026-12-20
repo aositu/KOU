@@ -5,6 +5,7 @@
 //! `--mcp` 都只是这层之上的入口，这样同一份逻辑可以在 macOS / Windows /
 //! Linux(含 arm/arm64) 上复用。
 
+pub mod agent;
 pub mod app;
 pub mod audio;
 pub mod bus;

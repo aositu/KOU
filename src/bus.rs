@@ -102,6 +102,8 @@ struct Hub {
     rec_tx: Sender<RecMsg>,
     /// 换分辨率：给采集监督线程发"重开采集 + 想要的尺寸"
     vid_tx: Mutex<Option<Sender<Option<(u32, u32)>>>>,
+    /// 被控机 agent 会话（TCP 7799，双向剪贴板）
+    agent: Arc<crate::agent::AgentHub>,
 }
 
 /// 录制控制句柄：GUI / 网页只发命令，编码器在核心服务里。
@@ -225,7 +227,23 @@ fn snapshot(hub: &Hub) -> Value {
         "video": {"format": format, "frames": frames, "fps": fps},
         "web": web_snapshot(hub),
         "record": record_snapshot(hub),
+        "agent": agent_snapshot(hub),
         "uptime": hub.started.elapsed().as_secs(),
+    })
+}
+
+fn agent_snapshot(hub: &Hub) -> Value {
+    let a = hub.agent.info();
+    json!({
+        "on": a.on,
+        "port": a.port,
+        "auto_sync": a.auto_sync,
+        "last_from_target": a.last_from_target,
+        "error": a.error,
+        "peers": a.peers.iter().map(|p| json!({
+            "name": p.name, "os": p.os, "addr": p.addr,
+            "clips_in": p.clips_in, "clips_out": p.clips_out,
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -272,6 +290,7 @@ fn sync_web(hub: &Hub) {
         opts,
         Some(hub.record_ctl()),
         hub.vid_tx.lock().ok().and_then(|g| g.clone()),
+        Some(Arc::clone(&hub.agent)),
     ) {
         Ok(h) => {
             let url = h.url();
@@ -627,7 +646,44 @@ fn handle_client(stream: UnixStream, hub: Arc<Hub>) {
                     }
                 }
             }
-            "video" => {
+            "agent" => {
+                let action = v["action"].as_str().unwrap_or("status");
+                let reply = match action {
+                    "status" => json!({"ok": true, "agent": agent_snapshot(&hub)}),
+                    "push" => {
+                        // 把主控剪贴板（或指定 text）直接推给被控机 agent
+                        let text = v["text"]
+                            .as_str()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| crate::clipboard::read().unwrap_or_default());
+                        if text.is_empty() {
+                            json!({"ok": false, "error": "剪贴板是空的"})
+                        } else {
+                            let n = hub.agent.push_clip(&text);
+                            json!({"ok": n > 0, "peers": n, "chars": text.chars().count()})
+                        }
+                    }
+                    "pull" => {
+                        // 取被控机最近一次上报的剪贴板，写进主控系统剪贴板
+                        let text = hub.agent.info().last_from_target;
+                        if text.is_empty() {
+                            json!({"ok": false, "error": "被控机还没上报过剪贴板"})
+                        } else {
+                            let wrote = crate::clipboard::write(&text);
+                            json!({"ok": true, "chars": text.chars().count(), "wrote_system_clipboard": wrote})
+                        }
+                    }
+                    "auto" => {
+                        let on = v["on"].as_bool().unwrap_or(true);
+                        hub.agent.set_auto_sync(on);
+                        json!({"ok": true, "auto_sync": on})
+                    }
+                    other => json!({"ok": false, "error": format!("不认识的 agent action：{other}")}),
+                };
+                let _ = out_tx.send(json_msg(&reply));
+                let _ = out_tx.send(json_msg(&snapshot(&hub)));
+            }
+        "video" => {
                 // 换采集分辨率："" / "auto" 表示回到自动挑最高档
                 let want = match v["res"].as_str().unwrap_or("") {
                     "" | "auto" => None,
@@ -760,6 +816,8 @@ pub fn run_core() -> Result<()> {
     let (rec_tx, rec_rx) = bounded::<RecMsg>(6);
     // 换分辨率通道必须早于 sync_web 建好，否则 Web 那一侧会拿到 None
     let (vid_tx, vid_rx) = bounded::<Option<(u32, u32)>>(4);
+    // 被控机 agent 会话：token 复用网页 token（同一台机器同一条信任链）
+    let agent = crate::agent::AgentHub::new(cfg.web_token.clone(), crate::agent::AGENT_PORT, true);
     let hub = Arc::new(Hub {
         service: Arc::clone(&service),
         shared: Arc::clone(&shared),
@@ -774,7 +832,10 @@ pub fn run_core() -> Result<()> {
         last_size: Mutex::new(None),
         rec_tx: rec_tx.clone(),
         vid_tx: Mutex::new(Some(vid_tx)),
+        agent: Arc::clone(&agent),
     });
+    agent.start();
+    agent.spawn_auto_sync();
 
     // 录制线程：独占 Recorder（不是 Send），finish() 也不会卡住帧泵
     {
@@ -1124,6 +1185,18 @@ impl BusClient {
         let _ = self.request(json!({"cmd": "switch"}));
     }
 
+    /// 被控机 agent：status / push / pull / auto
+    pub fn agent_cmd(&self, action: &str, text: Option<&str>, auto: Option<bool>) {
+        let mut v = json!({"cmd": "agent", "action": action});
+        if let Some(t) = text {
+            v["text"] = json!(t);
+        }
+        if let Some(a) = auto {
+            v["on"] = json!(a);
+        }
+        let _ = self.request(v);
+    }
+
     pub fn request_status(&self) {
         let _ = self.request(json!({"cmd": "status"}));
     }
@@ -1197,6 +1270,32 @@ fn apply_status(shared: &Shared, v: &Value) {
             error: w["error"].as_str().map(|s| s.to_string()),
         };
         if let Ok(mut slot) = shared.web.lock() {
+            *slot = Some(info);
+        }
+    }
+    if let Some(a) = v["agent"].as_object() {
+        let info = crate::usb::AgentState {
+            on: a["on"].as_bool().unwrap_or(false),
+            port: a["port"].as_u64().unwrap_or(0) as u16,
+            auto_sync: a["auto_sync"].as_bool().unwrap_or(true),
+            last_from_target: a["last_from_target"].as_str().unwrap_or("").to_string(),
+            error: a["error"].as_str().map(|s| s.to_string()),
+            peers: a["peers"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|p| crate::usb::AgentPeer {
+                            name: p["name"].as_str().unwrap_or("").to_string(),
+                            os: p["os"].as_str().unwrap_or("").to_string(),
+                            addr: p["addr"].as_str().unwrap_or("").to_string(),
+                            clips_in: p["clips_in"].as_u64().unwrap_or(0),
+                            clips_out: p["clips_out"].as_u64().unwrap_or(0),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        if let Ok(mut slot) = shared.agent.lock() {
             *slot = Some(info);
         }
     }

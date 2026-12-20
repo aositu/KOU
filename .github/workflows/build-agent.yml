@@ -1,0 +1,63 @@
+name: build-agent
+
+# 被控机端 kvm-agent 在三平台各出一份。主程序（GUI）只在 macOS 本地打，不放这里。
+on:
+  push:
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/build-agent.yml"
+  workflow_dispatch:
+
+jobs:
+  agent:
+    name: kvm-agent (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: kvm-agent-windows-x64.exe
+            binary: kvm-agent.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: kvm-agent-macos-arm64
+            binary: kvm-agent
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: kvm-agent-linux-x64
+            binary: kvm-agent
+    steps:
+      - uses: actions/checkout@v4
+
+      # Linux 上 lib 的采集/音频依赖要系统库；agent 自己只用剪贴板，但同一个 lib 会被编译
+      - name: 安装 Linux 系统依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev \
+            libxcb1-dev libxkbcommon-x11-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 构建 kvm-agent
+        run: cargo build --release --bin kvm-agent --target ${{ matrix.target }}
+
+      - name: 收集产物
+        shell: bash
+        run: |
+          mkdir -p out
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "out/${{ matrix.artifact }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: out/${{ matrix.artifact }}
+          if-no-files-found: error

@@ -1859,6 +1859,94 @@ impl App {
         }
 
         Self::section(ui, "剪贴板");
+
+        // —— 被控机 agent 直通：装了 agent 就是真正无缝双向，不需要中转页 ——
+        {
+            let ag = self.shared.agent_info();
+            let peers = ag.as_ref().map(|a| a.peers.len()).unwrap_or(0);
+            let (dot, color) = if peers > 0 {
+                ("● 已连接", ACCENT)
+            } else if ag.as_ref().map(|a| a.on).unwrap_or(false) {
+                ("○ 等待被控机接入", Color32::from_rgb(0xE0, 0xA0, 0x40))
+            } else {
+                ("○ 未启动", Color32::from_rgb(0xE0, 0x60, 0x60))
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("被控机直通").size(11.0).color(TEXT));
+                ui.label(RichText::new(dot).size(11.0).color(color));
+                if peers > 0 {
+                    let names: Vec<String> = ag
+                        .as_ref()
+                        .map(|a| {
+                            a.peers
+                                .iter()
+                                .map(|p| format!("{}（{}）", p.name, p.os))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    ui.label(RichText::new(names.join("、")).size(10.5).color(DIM));
+                }
+            });
+            if let Some(err) = ag.as_ref().and_then(|a| a.error.clone()) {
+                ui.label(RichText::new(err).size(10.0).color(Color32::from_rgb(0xE0, 0x60, 0x60)));
+            }
+            let auto_on = ag.as_ref().map(|a| a.auto_sync).unwrap_or(true);
+            let mut auto = auto_on;
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut auto, RichText::new("自动同步剪贴板").size(11.0))
+                    .on_hover_text("主控这边复制，被控机那边立刻能粘贴；被控机复制也能立刻在本机粘贴")
+                    .changed()
+                {
+                    if let Some(service) = &self.service {
+                        service.agent_cmd("auto", None, Some(auto));
+                    }
+                }
+                if ui
+                    .add_enabled(peers > 0, egui::Button::new("直接发到被控机").small())
+                    .on_hover_text("走 TCP 直连，中文/emoji/长文本都不丢（不再逐字敲 HID）")
+                    .clicked()
+                {
+                    match Self::system_clipboard_read() {
+                        Some(t) if !t.is_empty() => {
+                            let n = t.chars().count();
+                            if let Some(service) = &self.service {
+                                service.agent_cmd("push", Some(&t), None);
+                            }
+                            self.clipboard = t;
+                            self.toast(format!("已直发被控机（{n} 字）"), ACCENT);
+                        }
+                        _ => self.toast("系统剪贴板是空的", WARN),
+                    }
+                }
+                if ui
+                    .add_enabled(peers > 0, egui::Button::new("从被控机取回").small())
+                    .on_hover_text("取被控机最近一次复制的剪贴板内容，写进本机剪贴板")
+                    .clicked()
+                {
+                    if let Some(service) = &self.service {
+                        service.agent_cmd("pull", None, None);
+                    }
+                    self.toast("已请求取回（看下方中转内容）", ACCENT);
+                }
+            });
+            if peers == 0 {
+                let host = crate::web::local_ip().unwrap_or_else(|| "127.0.0.1".into());
+                let cmd = crate::agent::client_command(&host, crate::agent::AGENT_PORT, &self.config.web_token);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("在被控机运行：").size(10.0).color(DIM));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("复制 agent 命令").clicked() {
+                        ui.ctx().copy_text(cmd.clone());
+                        self.toast("agent 命令已复制", ACCENT);
+                    }
+                    ui.label(RichText::new(format!("端口 {}", crate::agent::AGENT_PORT)).size(10.0).color(DIM));
+                });
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("备用方式（没装 agent 时）").size(10.0).color(DIM));
+        }
         ui.label(
             RichText::new("在被控机上逐字输入（仅 ASCII；中文请用被控机自带输入法）")
                 .size(11.0)
