@@ -173,13 +173,55 @@ impl Config {
         let path = Self::path();
         match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<Self>(&text) {
-                Ok(cfg) => cfg.sanitized(),
+                Ok(cfg) => {
+                    // 目录被改写过（老默认值 → KOU）就顺手存回盘，别每次启动都重算一遍
+                    let raw_shot = cfg.shot_dir.clone();
+                    let raw_rec = cfg.record_dir.clone();
+                    let cfg = cfg.sanitized();
+                    if cfg.shot_dir != raw_shot || cfg.record_dir != raw_rec {
+                        if let Err(e) = cfg.save() {
+                            log::warn!("回写目录配置失败：{e}");
+                        }
+                    }
+                    cfg
+                }
                 Err(e) => {
                     log::warn!("配置文件解析失败，用默认值：{e}");
                     Self::default()
                 }
             },
             Err(_) => Self::default(),
+        }
+    }
+
+    /// 旧版本默认目录叫「KVM Card Mini」，现在统一叫 KOU。
+    /// 只处理正好等于旧默认值的情况（用户自己挑过的目录不动），
+    /// 并把旧目录里已经存下的图/录像搬到新目录，搬不动的留在原地不删。
+    fn repoint_legacy_dirs(&mut self) {
+        let h = home();
+        let pairs = [
+            (
+                h.join("Pictures").join("KVM Card Mini"),
+                h.join("Pictures").join("KOU"),
+            ),
+            (
+                h.join("Movies").join("KVM Card Mini"),
+                h.join("Movies").join("KOU"),
+            ),
+        ];
+        for (old, new) in pairs {
+            let mut touched = false;
+            if self.shot_dir == old {
+                self.shot_dir = new.clone();
+                touched = true;
+            }
+            if self.record_dir == old {
+                self.record_dir = new.clone();
+                touched = true;
+            }
+            if touched || old.is_dir() {
+                move_dir_contents(&old, &new);
+            }
         }
     }
 
@@ -204,6 +246,8 @@ impl Config {
         if self.record_dir.as_os_str().is_empty() {
             self.record_dir = Self::default().record_dir;
         }
+        // 改名前默认落在 `~/Pictures|Movies/KVM Card Mini`，统一改到 KOU
+        self.repoint_legacy_dirs();
         // 分辨率写坏了就当自动，不要拿一个打不开的尺寸去开相机
         if let Some(res) = &self.cam_res {
             let ok = crate::video::parse_size(res).is_some();
@@ -345,4 +389,37 @@ mod tests {
         let back: Config = serde_json::from_str(&text).unwrap();
         assert_eq!(back.shot_dir, c.shot_dir);
     }
+}
+
+/// 把 `old` 下的文件逐个挪进 `new`（同名就跳过），挪空后删掉 `old`。
+/// 跨分区 rename 会失败，此时不删源文件，宁可留一份也不丢数据。
+fn move_dir_contents(old: &std::path::Path, new: &std::path::Path) {
+    if !old.is_dir() {
+        return;
+    }
+    if std::fs::create_dir_all(new).is_err() {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(old) else { return };
+    let mut moved = 0usize;
+    for ent in rd.flatten() {
+        let src = ent.path();
+        if !src.is_file() {
+            continue;
+        }
+        let Some(name) = src.file_name() else { continue };
+        let dst = new.join(name);
+        if dst.exists() {
+            continue;
+        }
+        match std::fs::rename(&src, &dst) {
+            Ok(_) => moved += 1,
+            Err(e) => log::warn!("搬移失败 {}：{e}", src.display()),
+        }
+    }
+    if moved > 0 {
+        log::info!("已把 {} 中的 {moved} 个文件搬到 {}", old.display(), new.display());
+    }
+    // 空目录才清理，里面还有东西就留着
+    let _ = std::fs::remove_dir(old);
 }
