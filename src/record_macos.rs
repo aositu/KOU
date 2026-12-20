@@ -24,10 +24,9 @@ use objc2_av_foundation::{
 };
 use objc2_core_media::{CMTime, CMTimeFlags};
 use objc2_core_video::{
-    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, CVPixelBuffer,
-    CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
-    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
-    CVPixelBufferPoolCreatePixelBuffer, CVPixelBufferUnlockBaseAddress,
+    kCVPixelFormatType_32BGRA, CVPixelBuffer, CVPixelBufferGetBaseAddress,
+    CVPixelBufferGetBytesPerRow, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferPool, CVPixelBufferPoolCreatePixelBuffer, CVPixelBufferUnlockBaseAddress,
 };
 use objc2_foundation::{NSError, NSMutableDictionary, NSNumber, NSString, NSURL};
 use objc2_quartz_core::CACurrentMediaTime;
@@ -231,7 +230,7 @@ impl Recorder {
             dict_set(
                 &attrs,
                 &NSString::from_str("PixelFormatType"),
-                &NSNumber::new_u32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as u32),
+                &NSNumber::new_u32(kCVPixelFormatType_32BGRA as u32),
             );
             dict_set(&attrs, &NSString::from_str("Width"), &NSNumber::new_usize(width));
             dict_set(
@@ -425,22 +424,20 @@ impl Recorder {
 
             let pb = self.new_pixel_buffer()?;
             CVPixelBufferLockBaseAddress(&pb, CVPixelBufferLockFlags(0));
-            let y_ptr = CVPixelBufferGetBaseAddressOfPlane(&pb, 0) as *mut u8;
-            let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&pb, 0);
-            let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(&pb, 1) as *mut u8;
-            let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&pb, 1);
-            if y_ptr.is_null() || uv_ptr.is_null() {
+            // Frame.rgba 是采集线程已经解好的 RGBA8；这里直接喂 32BGRA 给 VideoToolbox，
+            // 色彩空间转换交给系统（比手写 RGBA→YUV 更准，也不会把通道顺序搞反）。
+            let base = CVPixelBufferGetBaseAddress(&pb) as *mut u8;
+            let stride = CVPixelBufferGetBytesPerRow(&pb);
+            if base.is_null() {
                 CVPixelBufferUnlockBaseAddress(&pb, CVPixelBufferLockFlags(0));
-                return Err(anyhow!("像素缓冲没有平面地址"));
+                return Err(anyhow!("像素缓冲没有基地址"));
             }
-            yuyv_to_nv12(
+            rgba_to_bgra(
                 &frame.rgba,
                 frame.width,
                 frame.height,
-                y_ptr,
-                y_stride,
-                uv_ptr,
-                uv_stride,
+                base,
+                stride,
             );
             CVPixelBufferUnlockBaseAddress(&pb, CVPixelBufferLockFlags(0));
 
@@ -495,7 +492,7 @@ impl Recorder {
             None,
             self.width,
             self.height,
-            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelFormatType_32BGRA,
             None,
             std::ptr::NonNull::from(&mut out),
         );
@@ -564,7 +561,37 @@ fn unique_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
     path
 }
 
-/// YUYV(4:2:2) → NV12(4:2:0) 写入两个平面。
+/// RGBA8(`Frame.rgba`) → BGRA8 逐行写入 CVPixelBuffer。
+///
+/// 采集线程输出的是 RGBA，而 VideoToolbox 硬编最稳的输入是 32BGRA，
+/// 所以只做一次 R/B 交换即可，YUV 转换交给系统。
+///
+/// # Safety
+/// `dst` 必须指向至少 `height * stride` 字节的可写内存。
+pub unsafe fn rgba_to_bgra(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    dst: *mut u8,
+    stride: usize,
+) {
+    if src.len() < width * height * 4 {
+        return;
+    }
+    for row in 0..height {
+        let s = src.as_ptr().add(row * width * 4);
+        let d = dst.add(row * stride);
+        for x in 0..width {
+            let i = x * 4;
+            *d.add(i) = *s.add(i + 2); // B
+            *d.add(i + 1) = *s.add(i + 1); // G
+            *d.add(i + 2) = *s.add(i); // R
+            *d.add(i + 3) = 0xFF; // A
+        }
+    }
+}
+
+/// YUYV(4:2:2) → NV12(4:2:0) 写入两个平面（备用：若将来把 YUYV 原始帧直接喂给录制）。
 ///
 /// YUYV 布局：`Y0 U Y1 V` 每两个像素 4 字节。NV12 色度平面每 2×2 一个 U/V 对，
 /// 所以只取偶数行的色度——KVM 画面里看不出行间色度差别，省一半读写。
