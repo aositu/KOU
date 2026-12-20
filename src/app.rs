@@ -2120,8 +2120,14 @@ impl App {
             // toast
             if let Some((msg, at)) = &self.toast {
                 if at.elapsed() < Duration::from_secs(3) {
+                    // 全屏时顶栏浮层占着顶部让位区，toast 要落在浮层下面，否则刚提示就被盖住
+                    let toast_y = if self.fullscreen {
+                        rect.min.y + MENU_BAR_INSET + 76.0
+                    } else {
+                        rect.min.y + 34.0
+                    };
                     let toast_rect = egui::Rect::from_center_size(
-                        egui::pos2(rect.center().x, rect.min.y + 34.0),
+                        egui::pos2(rect.center().x, toast_y),
                         egui::vec2(360.0, 30.0),
                     );
                     ui.painter()
