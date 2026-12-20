@@ -63,6 +63,11 @@ impl Recorder {
     pub fn elapsed(&self) -> f64 {
         0.0
     }
+    /// 给上层统一用的失败原因（真实现里是编码器的具体报错）。
+    pub fn error_detail(&self) -> Option<String> {
+        Some(UNSUPPORTED.to_string())
+    }
+
     pub fn note_dropped(&mut self) {}
     pub fn push(&mut self, _frame: &Frame) -> Result<bool> {
         Ok(false)
