@@ -332,6 +332,14 @@ pub struct App {
     fs_confirm: Option<(Vec<String>, Vec<std::path::PathBuf>)>,
     /// 正在改名的远端条目：(原名, 输入框)
     fs_rename: Option<(String, String)>,
+    /// 等发送的队列：(本机路径, 目标全路径)
+    fs_queue: Vec<(String, String)>,
+    /// 正在探测续传点的任务 id
+    fs_probing: Option<u64>,
+    /// 已经处理过的探针结果 id（避免同一结果重复消费）
+    fs_probe_seen: u64,
+    /// `--send <文件>` 启动时丢进待发清单的文件（命令行直发，也方便自动化测试）
+    fs_autosend: Vec<std::path::PathBuf>,
     rgb: [u8; 3],
     show_log: bool,
     fullscreen: bool,
@@ -453,9 +461,21 @@ impl App {
             fs_jobs: Vec::new(),
             fs_job_tx: fs_job_tx.clone(),
             fs_job_rx,
-            fs_job_seq: 1,
+            fs_job_seq: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(1),
             fs_confirm: None,
             fs_rename: None,
+            fs_queue: Vec::new(),
+            fs_probing: None,
+            fs_probe_seen: 0,
+            fs_autosend: std::env::args()
+                .collect::<Vec<String>>()
+                .windows(2)
+                .filter(|w| w[0] == "--send")
+                .map(|w| std::path::PathBuf::from(&w[1]))
+                .collect(),
             rgb: [0x20, 0xC0, 0x80],
             show_log: false,
             fullscreen: false,
@@ -2604,6 +2624,9 @@ impl App {
             }
         }
 
+        // 每帧推进发送队列（探针回来就接着发下一段）
+        self.fs_pump(ag);
+
         // 第一次打开：先把本机目录和远端目录都拉一遍
         if !self.fs_asked && ready {
             self.fs_asked = true;
@@ -2613,6 +2636,19 @@ impl App {
             self.fs_refresh_local();
             let p = self.fs_path.clone();
             self.fs_request_dir(&p);
+        }
+
+        if !self.fs_autosend.is_empty() {
+            if self.fs_asked && ready && !self.fs_path.is_empty() {
+                let files = std::mem::take(&mut self.fs_autosend);
+                log::info!("命令行直发 {} 个文件到 {}", files.len(), self.fs_path);
+                self.fs_enqueue(files);
+            } else {
+                log::info!(
+                    "命令行直发排队中：asked={} ready={} path={}",
+                    self.fs_asked, ready, self.fs_path
+                );
+            }
         }
 
         // 远端目录回包同步（按 id 判新旧）
@@ -2916,6 +2952,13 @@ impl App {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(RichText::new("传输").size(11.0).color(pal().text).strong());
+                if !self.fs_queue.is_empty() {
+                    ui.label(
+                        RichText::new(format!("排队 {}", self.fs_queue.len()))
+                            .size(10.0)
+                            .color(pal().dim),
+                    );
+                }
                 if ui.small_button("清除已完成").clicked() {
                     clear_jobs = true;
                 }
@@ -2931,6 +2974,7 @@ impl App {
                             let secs = j.started.elapsed().as_secs_f64().max(0.05);
                             let speed = j.done as f64 / secs;
                             let label = match j.state {
+                                JobState::Probing => format!("{}  检测续传点…", j.name),
                                 JobState::Running => format!(
                                     "{}  {} / {}  {}/s",
                                     j.name,
@@ -2943,6 +2987,7 @@ impl App {
                                 JobState::Failed => format!("{}  失败：{}", j.name, j.err),
                             };
                             let color = match j.state {
+                                JobState::Probing => pal().dim,
                                 JobState::Running => pal().text,
                                 JobState::Done => pal().accent,
                                 _ => pal().warn,
@@ -2952,7 +2997,9 @@ impl App {
                                     .desired_width(150.0)
                                     .text(RichText::new(label).size(9.5).color(color)),
                             );
-                            if j.state == JobState::Running && ui.small_button("取消").clicked() {
+                            if matches!(j.state, JobState::Running | JobState::Probing)
+                                && ui.small_button("取消").clicked()
+                            {
                                 cancel_job = Some(j.id);
                             }
                         });
@@ -3095,8 +3142,14 @@ impl App {
             self.fs_request_dir(&p);
         }
         if let Some(id) = cancel_job {
-            if let Some(j) = self.fs_jobs.iter().find(|j| j.id == id) {
+            if let Some(j) = self.fs_jobs.iter_mut().find(|j| j.id == id) {
                 j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                if j.state == JobState::Probing {
+                    j.state = JobState::Cancelled;
+                }
+            }
+            if self.fs_probing == Some(id) {
+                self.fs_probing = None;
             }
         }
         if clear_jobs {
@@ -3145,103 +3198,210 @@ impl App {
         self.fs_start_jobs(files, &dest);
     }
 
-    /// 真正开跑：每个文件一个任务，后台线程里逐片发。
+    /// 把一个批次排进发送队列（真正的传输由 fs_pump 逐个推进，方便续传）。
     fn fs_start_jobs(&mut self, files: Vec<std::path::PathBuf>, dest: &str) {
-        let bus = match &self.service {
-            Some(Service::Bus(b)) => Some(std::sync::Arc::clone(b)),
-            _ => None,
-        };
         for p in files {
             let name = p
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "file".into());
-            let total = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            self.fs_queue.push((p.to_string_lossy().to_string(), remote_join(dest, &name)));
+        }
+        self.fs_pump(None);
+    }
+
+    /// 推进队列：一次只处理一个文件——先问被控机续传点，再按偏移发剩余分片。
+    fn fs_pump(&mut self, ag: Option<&crate::usb::AgentState>) {
+        // 探针回来了？
+        if let Some(pr) = ag.and_then(|a| a.probe.clone()) {
+            let waiting = self.fs_probing;
+            if let Some(id) = waiting {
+                let same_target = self
+                    .fs_jobs
+                    .iter()
+                    .any(|j| j.id == id && j.target == pr.name);
+                if pr.id != 0 && same_target && pr.id == id && pr.id != self.fs_probe_seen {
+                    self.fs_probe_seen = pr.id;
+                    self.fs_probing = None;
+                    let err = pr.err.clone();
+                    let complete = pr.complete;
+                    let got = pr.got;
+                    let mut skip_name: Option<String> = None;
+                    if let Some(j) = self.fs_jobs.iter_mut().find(|j| j.id == id) {
+                        if let Some(e) = err {
+                            j.state = JobState::Failed;
+                            j.err = e;
+                        } else if complete {
+                            // 被控机上已经是同一个完整文件，直接算完成
+                            j.state = JobState::Done;
+                            j.done = j.total;
+                            skip_name = Some(j.name.clone());
+                        } else {
+                            j.start = got;
+                            j.done = got;
+                        }
+                    }
+                    if let Some(n) = skip_name {
+                        self.toast(format!("{n} 已存在且大小一致，跳过"), pal().accent);
+                    }
+                    // 需要接着发的那一档
+                    if let Some(j) = self.fs_jobs.iter().find(|j| j.id == id).cloned() {
+                        if j.state == JobState::Probing {
+                            if j.start > 0 {
+                                self.toast(
+                                    format!("续传 {}：已收 {}，从断点接着发", j.name, human_size(j.start)),
+                                    pal().accent,
+                                );
+                            }
+                            self.fs_spawn(j.id, std::path::PathBuf::from(&j.path), j.target.clone(), j.start, j.total);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 正在探测的任务不存在了（被取消/已失败）就放开闸门
+        if let Some(id) = self.fs_probing {
+            let alive = self
+                .fs_jobs
+                .iter()
+                .any(|j| j.id == id && j.state == JobState::Probing);
+            if !alive {
+                self.fs_probing = None;
+            }
+        }
+
+        // 上一个发完/失败了，再取下一个
+        let busy = self
+            .fs_jobs
+            .iter()
+            .any(|j| matches!(j.state, JobState::Probing | JobState::Running));
+        if self.fs_probing.is_none() && !busy && !self.fs_queue.is_empty() {
+            let (path, target) = self.fs_queue.remove(0);
+            let name = std::path::Path::new(&path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             let id = self.fs_job_seq;
             self.fs_job_seq += 1;
-            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.fs_jobs.insert(
                 0,
                 FsJob {
                     id,
-                    name: name.clone(),
-                    path: p.to_string_lossy().to_string(),
+                    name,
+                    path,
+                    target: target.clone(),
+                    start: 0,
                     total,
                     done: 0,
-                    state: JobState::Running,
+                    state: JobState::Probing,
                     err: String::new(),
                     started: std::time::Instant::now(),
-                    cancel: std::sync::Arc::clone(&cancel),
+                    cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 },
             );
-            let target = remote_join(dest, &name);
-            let tx = self.fs_job_tx.clone();
-            let Some(bus) = bus.clone() else {
-                if let Some(j) = self.fs_jobs.iter_mut().find(|j| j.id == id) {
-                    j.state = JobState::Failed;
-                    j.err = "没有连上核心服务".into();
-                }
-                continue;
-            };
-            std::thread::spawn(move || {
-                let bytes = match std::fs::read(&p) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let _ = tx.send(JobMsg {
-                            id,
-                            done: 0,
-                            total,
-                            state: JobState::Failed,
-                            err: format!("读不到文件：{e}"),
-                        });
-                        return;
-                    }
-                };
-                use base64::Engine;
-                let chunk = 32 * 1024usize;
-                let total_chunks = bytes.len().div_ceil(chunk).max(1) as u64;
-                let mut sent: u64 = 0;
-                for (i, part) in bytes.chunks(chunk).enumerate() {
-                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        let _ = tx.send(JobMsg {
-                            id,
-                            done: sent,
-                            total,
-                            state: JobState::Cancelled,
-                            err: String::new(),
-                        });
-                        return;
-                    }
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(part);
-                    bus.agent_more(serde_json::json!({
-                        "cmd": "agent", "action": "raw",
-                        "sub": {
-                            "cmd": "file_put", "id": id, "name": target,
-                            "seq": i, "total": total_chunks, "data": b64,
-                            "last": (i as u64) + 1 == total_chunks
-                        }
-                    }));
-                    sent = (((i as u64) + 1) * chunk as u64).min(bytes.len() as u64);
-                    let _ = tx.send(JobMsg {
-                        id,
-                        done: sent,
-                        total: bytes.len() as u64,
-                        state: JobState::Running,
-                        err: String::new(),
-                    });
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                let _ = tx.send(JobMsg {
-                    id,
-                    done: bytes.len() as u64,
-                    total: bytes.len() as u64,
-                    state: JobState::Done,
-                    err: String::new(),
-                });
-            });
+            self.fs_probing = Some(id);
+            log::info!("续传探针 #{id} → {target}（本机 {total} 字节）");
+            self.send_agent_payload(serde_json::json!({
+                "cmd": "file_probe", "id": id, "name": target, "size": total
+            }));
         }
-        let p = dest.to_string();
-        self.fs_request_dir(&p);
+    }
+
+    /// 起一个后台线程，从 start 字节开始把文件分片发给被控机。
+    fn fs_spawn(&mut self, id: u64, path: std::path::PathBuf, target: String, start: u64, total: u64) {
+        let bus = match &self.service {
+            Some(Service::Bus(b)) => Some(std::sync::Arc::clone(b)),
+            _ => None,
+        };
+        let Some(bus) = bus else {
+            if let Some(j) = self.fs_jobs.iter_mut().find(|j| j.id == id) {
+                j.state = JobState::Failed;
+                j.err = "没有连上核心服务".into();
+            }
+            return;
+        };
+        if let Some(j) = self.fs_jobs.iter_mut().find(|j| j.id == id) {
+            j.state = JobState::Running;
+            j.done = start;
+        }
+        let cancel = self
+            .fs_jobs
+            .iter()
+            .find(|j| j.id == id)
+            .map(|j| std::sync::Arc::clone(&j.cancel))
+            .unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let tx = self.fs_job_tx.clone();
+        std::thread::spawn(move || {
+            let mut f = match std::fs::File::open(&path) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = tx.send(JobMsg { id, done: start, total, state: JobState::Failed, err: format!("读不到文件：{e}") });
+                    return;
+                }
+            };
+            if start > 0 {
+                use std::io::Seek;
+                if f.seek(std::io::SeekFrom::Start(start)).is_err() {
+                    let _ = tx.send(JobMsg { id, done: start, total, state: JobState::Failed, err: "定位续传点失败".into() });
+                    return;
+                }
+            }
+            use base64::Engine;
+            use std::io::Read;
+            let chunk = 32 * 1024usize;
+            let total_chunks = total.div_ceil(chunk as u64).max(1);
+            let mut sent = start;
+            let mut seq = start / chunk as u64;
+            let mut buf = vec![0u8; chunk];
+            while sent < total {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = tx.send(JobMsg { id, done: sent, total, state: JobState::Cancelled, err: String::new() });
+                    return;
+                }
+                let want = ((total - sent) as usize).min(chunk);
+                let mut got = 0usize;
+                while got < want {
+                    match f.read(&mut buf[got..want]) {
+                        Ok(0) => break,
+                        Ok(n) => got += n,
+                        Err(e) => {
+                            let _ = tx.send(JobMsg { id, done: sent, total, state: JobState::Failed, err: format!("读文件失败：{e}") });
+                            return;
+                        }
+                    }
+                }
+                if got == 0 {
+                    let _ = tx.send(JobMsg { id, done: sent, total, state: JobState::Failed, err: "文件比预期短".into() });
+                    return;
+                }
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&buf[..got]);
+                let last = sent + got as u64 >= total;
+                bus.agent_more(serde_json::json!({
+                    "cmd": "agent", "action": "raw",
+                    "sub": {
+                        "cmd": "file_put", "id": id, "name": target,
+                        "seq": seq, "total": total_chunks, "offset": sent,
+                        "data": b64, "last": last
+                    }
+                }));
+                sent += got as u64;
+                seq += 1;
+                let _ = tx.send(JobMsg { id, done: sent, total, state: JobState::Running, err: String::new() });
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let _ = tx.send(JobMsg { id, done: total, total, state: JobState::Done, err: String::new() });
+        });
+    }
+
+    /// 往被控机 agent 透传一条原始报文（不需要等回包）。
+    fn send_agent_payload(&self, payload: serde_json::Value) {
+        if let Some(service) = &self.service {
+            service.agent_more(serde_json::json!({
+                "cmd": "agent", "action": "raw", "sub": payload
+            }));
+        }
     }
 
     /// 让被控机列一个目录（文件浏览器的"进入目录"动作）。
@@ -5026,6 +5186,8 @@ fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth
 /// 一个文件传输任务的状态。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JobState {
+    /// 正在问被控机"这个文件已经收到多少"（决定从哪续传）
+    Probing,
     Running,
     Done,
     Cancelled,
@@ -5033,11 +5195,16 @@ pub enum JobState {
 }
 
 /// 一个文件传输任务（主控 → 被控机）。
+#[derive(Clone)]
 pub struct FsJob {
     pub id: u64,
     pub name: String,
     /// 本机源文件路径
     pub path: String,
+    /// 被控机上的目标完整路径
+    pub target: String,
+    /// 从第几个字节开始发（断点续传点）
+    pub start: u64,
     pub total: u64,
     pub done: u64,
     pub state: JobState,

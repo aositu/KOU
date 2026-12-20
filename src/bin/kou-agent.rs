@@ -13,7 +13,7 @@
 //! 编译：`cargo build --release --bin kou-agent`
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -405,6 +405,30 @@ fn run_once(
                 let writer = Arc::clone(&writer);
                 std::thread::spawn(move || send_file(id, &name, writer));
             }
+            Some("file_probe") => {
+                // 续传探针：问被控机"这个文件已经收到多少了"。
+                let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let name = msg
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let size = msg.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                if !allow_fs {
+                    send(&writer, json!({"ev":"file_probe","id":id,"name":name,"got":0,"complete":false,"err":"被控机未开启文件权限，请用 --allow-fs 启动 kou-agent"}));
+                    continue;
+                }
+                match probe_upload(&name, size) {
+                    Ok((got, complete)) => send(
+                        &writer,
+                        json!({"ev":"file_probe","id":id,"name":name,"got":got,"complete":complete,"size":size}),
+                    ),
+                    Err(e) => send(
+                        &writer,
+                        json!({"ev":"file_probe","id":id,"name":name,"got":0,"complete":false,"err":e}),
+                    ),
+                }
+            }
             Some("file_put") => {
                 let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
                 let name = msg
@@ -413,6 +437,49 @@ fn run_once(
                     .unwrap_or("file")
                     .to_string();
                 let last = msg.get("last").and_then(|v| v.as_bool()).unwrap_or(false);
+                // 带 offset 的片走"直写临时文件"路径，天然支持断点续传
+                if let Some(off) = msg.get("offset").and_then(|v| v.as_u64()) {
+                    let data = msg
+                        .get("data")
+                        .and_then(|v| v.as_str())
+                        .map(|d| base64::engine::general_purpose::STANDARD.decode(d).unwrap_or_default())
+                        .unwrap_or_default();
+                    if !allow_fs {
+                        send(&writer, json!({"ev":"file","id":id,"name":name,"seq":0,"data":"","last":true,"err":"被控机未开启文件权限，请用 --allow-fs 启动 kou-agent"}));
+                        continue;
+                    }
+                    let target = match resolve_target(&name) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            send(&writer, json!({"ev":"file","id":id,"name":name,"seq":0,"data":"","last":true,"err":e}));
+                            continue;
+                        }
+                    };
+                    if let Some(dir) = target.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let part = part_path(&target);
+                    match append_chunk(&part, off, &data) {
+                        Err(e) => send(&writer, json!({"ev":"file","id":id,"name":name,"seq":0,"data":"","last":true,"err":e})),
+                        Ok(written) => {
+                            if last {
+                                match finish_part(&part, &target) {
+                                    Ok(path) => {
+                                        if !quiet {
+                                            println!("↓ 已保存 {path}（{written} 字节）");
+                                        }
+                                        send(&writer, json!({"ev":"file_ack","id":id,"name":path,"bytes":written}));
+                                    }
+                                    Err(e) => send(&writer, json!({"ev":"file","id":id,"name":name,"seq":0,"data":"","last":true,"err":e})),
+                                }
+                            } else {
+                                // 中间片不用回包：主控自己算得到进度，省一半流量
+                                let _ = written;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let data = msg
                     .get("data")
                     .and_then(|v| v.as_str())
@@ -715,7 +782,8 @@ fn send_file(id: u64, name: &str, w: Arc<Mutex<TcpStream>>) {
 }
 
 /// 主控推来的文件落到本机：给了绝对路径就按路径写，否则落到 Downloads。
-fn write_incoming(_id: u64, name: &str, bytes: &[u8]) -> Result<String, String> {
+/// 收文件落到哪：绝对路径就按给定的写，否则落用户 Downloads。
+fn resolve_target(name: &str) -> Result<std::path::PathBuf, String> {
     let path = std::path::Path::new(name);
     let target = if path.is_absolute() && path.parent().is_some_and(|p| p.exists()) {
         path.to_path_buf()
@@ -729,6 +797,75 @@ fn write_incoming(_id: u64, name: &str, bytes: &[u8]) -> Result<String, String> 
             .unwrap_or_else(|| "kou-file.bin".into());
         std::path::Path::new(&home).join("Downloads").join(base)
     };
+    Ok(target)
+}
+
+/// 续传用的临时文件：目标名后加 .koupart（传完才改名成正式文件）。
+fn part_path(target: &std::path::Path) -> std::path::PathBuf {
+    let mut s = target.as_os_str().to_os_string();
+    s.push(".koupart");
+    std::path::PathBuf::from(s)
+}
+
+/// 把一片数据写到临时文件的 offset 位置；返回写完后临时文件的总长度。
+fn append_chunk(part: &std::path::Path, off: u64, data: &[u8]) -> Result<u64, String> {
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(part)
+        .map_err(|e| format!("打开临时文件 {} 失败：{e}", part.display()))?;
+    let len = f
+        .metadata()
+        .map_err(|e| format!("读取临时文件长度失败：{e}"))?
+        .len();
+    if off > len {
+        return Err(format!("续传点不一致：已有 {len} 字节，却要写第 {off} 字节"));
+    }
+    if off < len {
+        // 重复片或半片：截掉这一段重写，保证幂等
+        f.set_len(off).map_err(|e| format!("截断临时文件失败：{e}"))?;
+    }
+    f.seek(SeekFrom::Start(off))
+        .map_err(|e| format!("定位写入点失败：{e}"))?;
+    f.write_all(data).map_err(|e| format!("写入失败：{e}"))?;
+    f.flush().map_err(|e| format!("刷盘失败：{e}"))?;
+    Ok(off + data.len() as u64)
+}
+
+/// 收齐后把临时文件转正（Windows 上 rename 不能覆盖已存在文件，先删）。
+fn finish_part(part: &std::path::Path, target: &std::path::Path) -> Result<String, String> {
+    if target.exists() {
+        let _ = std::fs::remove_file(target);
+    }
+    std::fs::rename(part, target)
+        .map_err(|e| format!("改名 {} 失败：{e}", target.display()))?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+/// 续传探针：临时文件已收多少、目标是否已经完整存在。
+fn probe_upload(name: &str, size: u64) -> Result<(u64, bool), String> {
+    let target = resolve_target(name)?;
+    let part = part_path(&target);
+    let part_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let have = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+    if have > 0 && (size == 0 || have == size) {
+        return Ok((have, true));
+    }
+    let mut got = part_len;
+    if size > 0 && got > size {
+        let _ = std::fs::remove_file(&part);
+        got = 0;
+    }
+    if got > 0 {
+        println!("↺ 续传 {}：被控机已有 {got} 字节，从这里接着收", target.display());
+    }
+    Ok((got, false))
+}
+
+/// 老式整包写入（不带 offset 的调用还走这里）。
+fn write_incoming(_id: u64, name: &str, bytes: &[u8]) -> Result<String, String> {
+    let target = resolve_target(name)?;
     if let Some(dir) = target.parent() {
         let _ = std::fs::create_dir_all(dir);
     }

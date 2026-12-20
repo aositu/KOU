@@ -159,6 +159,8 @@ pub struct AgentState {
     pub ls: Option<crate::agent::DirListing>,
     /// 正在接收的文件进度：(名字, 已完成片数, 总片数)。
     pub rx: Option<(String, u64, u64)>,
+    /// 最近一次续传探针结果（上传前查"已经传了多少"）。
+    pub probe: Option<crate::agent::ProbeInfo>,
 }
 
 pub struct Shared {

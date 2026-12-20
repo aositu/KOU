@@ -251,6 +251,10 @@ fn agent_snapshot(hub: &Hub) -> Value {
         "rx": hub.agent.file_rx_progress().map(|(name, got, total)| json!({
             "name": name, "got": got, "total": total
         })),
+        "probe": hub.agent.upload_probe().map(|p| json!({
+            "id": p.id, "name": p.name, "got": p.got, "size": p.size,
+            "complete": p.complete, "err": p.err
+        })),
         "ls": hub.agent.dir_listing().map(|d| json!({
             "path": d.path,
             "parent": d.parent,
@@ -1475,6 +1479,14 @@ fn apply_status(shared: &Shared, v: &Value) {
                     r["got"].as_u64().unwrap_or(0),
                     r["total"].as_u64().unwrap_or(0),
                 )
+            }),
+            probe: a["probe"].as_object().map(|p| crate::agent::ProbeInfo {
+                id: p["id"].as_u64().unwrap_or(0),
+                name: p["name"].as_str().unwrap_or("").to_string(),
+                got: p["got"].as_u64().unwrap_or(0),
+                size: p["size"].as_u64().unwrap_or(0),
+                complete: p["complete"].as_bool().unwrap_or(false),
+                err: p["err"].as_str().map(|s| s.to_string()),
             }),
             ls: a["ls"].as_object().map(|d| crate::agent::DirListing {
                 path: d["path"].as_str().unwrap_or("").to_string(),

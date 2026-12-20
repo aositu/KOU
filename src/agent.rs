@@ -76,6 +76,17 @@ pub struct DirListing {
     pub id: u64,
 }
 
+/// 续传探针回包：被控机上这个文件已经收到多少字节。
+#[derive(Clone, Debug, Default)]
+pub struct ProbeInfo {
+    pub id: u64,
+    pub name: String,
+    pub got: u64,
+    pub size: u64,
+    pub complete: bool,
+    pub err: Option<String>,
+}
+
 /// 给 UI / 网页看的状态快照。
 #[derive(Clone, Debug, Default)]
 pub struct AgentInfo {
@@ -125,6 +136,8 @@ pub struct AgentHub {
     ls: Mutex<Option<DirListing>>,
     /// 正在接收的文件进度：(名字, 已完成片数, 总片数)。
     rx_progress: Mutex<Option<(String, u64, u64)>>,
+    /// 最近一次续传探针结果（GUI 用它决定从哪个字节接着发）。
+    probe: Mutex<Option<ProbeInfo>>,
 }
 
 impl AgentHub {
@@ -149,6 +162,7 @@ impl AgentHub {
             ime: Mutex::new(Vec::new()),
             ls: Mutex::new(None),
             rx_progress: Mutex::new(None),
+            probe: Mutex::new(None),
         })
     }
 
@@ -454,6 +468,20 @@ impl AgentHub {
                         *g = Some(DirListing { path, parent, entries, err, id });
                     }
                 }
+                Some("file_probe") => {
+                    let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let got = msg.get("got").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let size = msg.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let complete = msg.get("complete").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let err = msg.get("err").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    if let Some(e) = &err {
+                        log::warn!("续传探针失败：{e}");
+                    }
+                    if let Ok(mut g) = self.probe.lock() {
+                        *g = Some(ProbeInfo { id, name, got, size, complete, err });
+                    }
+                }
                 Some("mkdir") => {
                     let ok = msg.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                     if let Ok(mut g) = self.shell_out.lock() {
@@ -672,6 +700,11 @@ impl AgentHub {
     /// UI 读接收进度：(名字, 已完成片数, 总片数)。
     pub fn file_rx_progress(&self) -> Option<(String, u64, u64)> {
         self.rx_progress.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// UI 读最近一次续传探针结果。
+    pub fn upload_probe(&self) -> Option<ProbeInfo> {
+        self.probe.lock().ok().and_then(|g| g.clone())
     }
 
     /// UI 读最近一次列目录结果。
