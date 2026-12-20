@@ -331,6 +331,32 @@ fn run_once(
                 let writer = Arc::clone(&writer);
                 std::thread::spawn(move || run_shell(id, &cmdline, writer));
             }
+            Some("ls") => {
+                // 列目录：给主控一个能"点进去"的文件浏览器，而不是让人手打绝对路径
+                let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if !allow_fs {
+                    send(&writer, json!({"ev":"ls","id":id,"path":path,"entries":[],"err":"被控机未开启文件权限，请用 --allow-fs 启动 kou-agent"}));
+                    continue;
+                }
+                let writer = Arc::clone(&writer);
+                std::thread::spawn(move || send_ls(id, &path, writer));
+            }
+            Some("mkdir") => {
+                let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let parent = msg.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if !allow_fs {
+                    send(&writer, json!({"ev":"mkdir","id":id,"ok":false,"err":"被控机未开启文件权限，请用 --allow-fs 启动 kou-agent"}));
+                    continue;
+                }
+                let target = join_path(&parent, &name);
+                let ok = std::fs::create_dir_all(&target).is_ok();
+                if !ok {
+                    eprintln!("新建文件夹失败：{target}");
+                }
+                send(&writer, json!({"ev":"mkdir","id":id,"ok":ok,"path":target}));
+            }
             Some("file_get") => {
                 let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
                 let name = msg
@@ -556,6 +582,73 @@ fn run_shell(id: u64, cmdline: &str, w: Arc<Mutex<TcpStream>>) {
     }
     let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
     send(&w, json!({"ev":"shell","id":id,"out":"","done":true,"code":code}));
+}
+
+/// 被控机侧"拼路径"：Windows 用反斜杠，其它用斜杠；目录已经以分隔符结尾就不再补。
+fn join_path(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        return name.to_string();
+    }
+    let sep = if dir.contains('\\') || dir.contains(':') { "\\" } else { "/" };
+    if dir.ends_with('\\') || dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}{sep}{name}")
+    }
+}
+
+/// 被控机用户主目录（列目录的起点）。
+fn home_dir() -> Option<String> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+/// 把本地目录读成 JSON 条目列表回给主控。
+fn send_ls(id: u64, path: &str, w: Arc<Mutex<TcpStream>>) {
+    let path = if path.trim().is_empty() {
+        home_dir().unwrap_or_else(|| ".".into())
+    } else {
+        path.to_string()
+    };
+    let rd = match std::fs::read_dir(&path) {
+        Ok(r) => r,
+        Err(e) => {
+            send(
+                &w,
+                json!({"ev":"ls","id":id,"path":path,"entries":[],"err":format!("打不开目录：{e}")}),
+            );
+            return;
+        }
+    };
+    let mut entries = Vec::new();
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        let meta = ent.metadata().ok();
+        let dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        entries.push(json!({"name": name, "dir": dir, "size": size}));
+    }
+    entries.sort_by(|a, b| {
+        let ad = a["dir"].as_bool().unwrap_or(false);
+        let bd = b["dir"].as_bool().unwrap_or(false);
+        bd.cmp(&ad).then_with(|| {
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&b["name"].as_str().unwrap_or("").to_lowercase())
+        })
+    });
+    let parent = std::path::Path::new(&path)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .filter(|p| !p.is_empty());
+    send(
+        &w,
+        json!({"ev":"ls","id":id,"path":path,"parent":parent,"entries":entries}),
+    );
 }
 
 fn send_file(id: u64, name: &str, w: Arc<Mutex<TcpStream>>) {

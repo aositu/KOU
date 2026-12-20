@@ -248,6 +248,15 @@ fn agent_snapshot(hub: &Hub) -> Value {
         "shell": hub.agent.shell_lines(),
         "ime": hub.agent.ime_lines(),
         "file": hub.agent.peek_file(),
+        "ls": hub.agent.dir_listing().map(|d| json!({
+            "path": d.path,
+            "parent": d.parent,
+            "err": d.err,
+            "id": d.id,
+            "entries": d.entries.iter().map(|e| json!({
+                "name": e.name, "dir": e.dir, "size": e.size
+            })).collect::<Vec<_>>(),
+        })),
         "peers": a.peers.iter().map(|p| json!({
             "name": p.name, "os": p.os, "addr": p.addr,
             "clips_in": p.clips_in, "clips_out": p.clips_out,
@@ -733,17 +742,41 @@ fn handle_client(stream: UnixStream, hub: Arc<Hub>) {
                         let n = hub.agent.request_file(name);
                         json!({"ok": n > 0, "peers": n})
                     }
+                    "ls" => {
+                        let path = v["path"].as_str().unwrap_or("");
+                        let id = hub.agent.list_dir(path);
+                        json!({"ok": true, "id": id})
+                    }
+                    "mkdir" => {
+                        let parent = v["path"].as_str().unwrap_or("");
+                        let name = v["name"].as_str().unwrap_or("新建文件夹");
+                        let id = hub.agent.make_dir(parent, name);
+                        json!({"ok": true, "id": id})
+                    }
                     "file_take" => {
                         let dir = v["dir"].as_str().unwrap_or("").to_string();
+                        // 给了完整目标路径（"另存为…"对话框返回的）就按那个名字落盘
+                        let want_path = v["path"].as_str().map(|s| s.to_string());
                         match hub.agent.take_file() {
                             Some((name, bytes)) => {
                                 let got = bytes.len();
-                                let saved = if dir.is_empty() {
+                                let dest = if let Some(p) = want_path {
+                                    Some(std::path::PathBuf::from(p))
+                                } else if dir.is_empty() {
                                     None
                                 } else {
-                                    let p = std::path::Path::new(&dir).join(&name);
-                                    let _ = std::fs::create_dir_all(&dir);
-                                    std::fs::write(&p, &bytes).ok().map(|_| p.to_string_lossy().to_string())
+                                    Some(std::path::Path::new(&dir).join(&name))
+                                };
+                                let saved = match dest {
+                                    Some(p) => {
+                                        if let Some(parent) = p.parent() {
+                                            let _ = std::fs::create_dir_all(parent);
+                                        }
+                                        std::fs::write(&p, &bytes)
+                                            .ok()
+                                            .map(|_| p.to_string_lossy().to_string())
+                                    }
+                                    None => None,
                                 };
                                 json!({"ok": true, "name": name, "bytes": got, "saved": saved})
                             }
@@ -1401,6 +1434,24 @@ fn apply_status(shared: &Shared, v: &Value) {
                     f["name"].as_str().unwrap_or("?").to_string(),
                     f["bytes"].as_u64().unwrap_or(0),
                 )
+            }),
+            ls: a["ls"].as_object().map(|d| crate::agent::DirListing {
+                path: d["path"].as_str().unwrap_or("").to_string(),
+                parent: d["parent"].as_str().map(|s| s.to_string()),
+                err: d["err"].as_str().map(|s| s.to_string()),
+                id: d["id"].as_u64().unwrap_or(0),
+                entries: d["entries"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|e| crate::agent::DirEntry {
+                                name: e["name"].as_str().unwrap_or("").to_string(),
+                                dir: e["dir"].as_bool().unwrap_or(false),
+                                size: e["size"].as_u64().unwrap_or(0),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             }),
             peers: a["peers"]
                 .as_array()

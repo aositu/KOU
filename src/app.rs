@@ -298,6 +298,25 @@ pub struct App {
     shell_input: String,
     file_local: String,
     file_remote: String,
+    // —— 文件浏览器（参考 RustDesk：点目录进去，不手打绝对路径） ——
+    /// 被控机当前目录
+    fs_path: String,
+    /// 路径输入框里的文本（回车/转到 才跳）
+    fs_path_edit: String,
+    /// 当前目录列表
+    fs_list: Option<crate::agent::DirListing>,
+    /// 已经渲染过的回包 id（防止旧回包倒灌）
+    fs_loaded_id: u64,
+    /// 列表里选中的条目名
+    fs_sel: Option<String>,
+    /// 列目录错误
+    fs_err: Option<String>,
+    /// 本机待发送的文件（可多选 / 整目录）
+    fs_local: Vec<std::path::PathBuf>,
+    /// 是否已经自动请求过一次目录（开面板即有内容）
+    fs_asked: bool,
+    /// 新建文件夹输入框
+    fs_newdir: String,
     rgb: [u8; 3],
     show_log: bool,
     fullscreen: bool,
@@ -344,6 +363,8 @@ pub enum Confirm {
 
 impl App {
     pub fn new(ctx: egui::Context, shared: Arc<Shared>, notify: Notify) -> Self {
+        // `kou --files`：启动就打开文件传输面板（调试/常用入口都方便）
+        let start_files = std::env::args().any(|a| a == "--files");
         // USB 服务线程必须在 UI 线程之外常驻（见 usb.rs 里 UsbService 的说明）
         let config = Config::load();
         let service = match Service::open(Arc::clone(&shared), Arc::clone(&notify)) {
@@ -395,11 +416,20 @@ impl App {
             clipboard: String::new(),
             show_chat: false,
             show_term: false,
-            show_files: false,
+            show_files: start_files,
             chat_input: String::new(),
             shell_input: String::new(),
             file_local: String::new(),
             file_remote: String::new(),
+            fs_path: String::new(),
+            fs_path_edit: String::new(),
+            fs_list: None,
+            fs_loaded_id: 0,
+            fs_sel: None,
+            fs_err: None,
+            fs_local: Vec::new(),
+            fs_asked: false,
+            fs_newdir: String::new(),
             rgb: [0x20, 0xC0, 0x80],
             show_log: false,
             fullscreen: false,
@@ -2328,6 +2358,9 @@ impl App {
         }
         if ui.add_enabled(ready, egui::Button::new("文件传输…")).clicked() {
             self.show_files = true;
+            // 一开窗就去列出被控机目录（当前看到的目录，首次是用户主目录）
+            let p = self.fs_path.clone();
+            self.fs_request_dir(&p);
         }
         ui.separator();
         if let Some(a) = ag.as_ref() {
@@ -2472,113 +2505,347 @@ impl App {
         }
 
         if self.show_files {
+            // 第一次打开这个面板时先向被控机要一次目录，省得界面空着等用户点"刷新"。
+            // 要等 agent 真的连上（ready）再发，否则启动早期这一发会石沉大海，
+            // fs_asked 一置位就再也不会自动补一次。
+            if !self.fs_asked && ready {
+                self.fs_asked = true;
+                let p = self.fs_path.clone();
+                self.fs_request_dir(&p);
+            }
+            // 被控机回的最新目录一到就换到界面上（按请求 id 判断，避免旧回包倒灌）
+            if let Some(ls) = ag.as_ref().and_then(|a| a.ls.clone()) {
+                if ls.id != self.fs_loaded_id {
+                    self.fs_loaded_id = ls.id;
+                    self.fs_path = ls.path.clone();
+                    self.fs_path_edit = ls.path.clone();
+                    self.fs_err = ls.err.clone();
+                    self.fs_list = Some(ls);
+                    self.fs_sel = None;
+                }
+            }
             let mut open = true;
             egui::Window::new("文件传输")
                 .open(&mut open)
                 .resizable(true)
-                .default_pos([60.0, 480.0])
-                .default_size([560.0, 300.0])
+                .default_pos([60.0, 360.0])
+                .default_size([620.0, 460.0])
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("主控 → 被控机").size(11.0).color(pal().text).strong());
+                    // ── 被控机：像资源管理器一样点进去，不用手打绝对路径 ──
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.file_local)
-                                .hint_text("本机文件绝对路径")
-                                .desired_width(300.0),
+                        ui.label(
+                            RichText::new("被控机")
+                                .size(11.0)
+                                .color(pal().text)
+                                .strong(),
                         );
-                        if ui.small_button("选择…").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().pick_file() {
-                                self.file_local = p.to_string_lossy().to_string();
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.fs_path_edit)
+                                .hint_text(r"留空 → 用户目录；也可粘 C:\Users\me")
+                                .desired_width(280.0),
+                        );
+                        if resp.has_focus() {
+                            self.text_focus = true;
+                        }
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let mut go: Option<String> = None;
+                        if enter {
+                            go = Some(self.fs_path_edit.clone());
+                        }
+                        if ui.button("转到").clicked() {
+                            go = Some(self.fs_path_edit.clone());
+                        }
+                        let parent = self.fs_list.as_ref().and_then(|l| l.parent.clone());
+                        if ui
+                            .add_enabled(parent.is_some(), egui::Button::new("上一级"))
+                            .clicked()
+                        {
+                            if let Some(p) = parent {
+                                go = Some(p);
                             }
                         }
+                        if ui.button("刷新").clicked() {
+                            go = Some(self.fs_path.clone());
+                        }
+                        if let Some(p) = go {
+                            self.fs_request_dir(&p);
+                        }
                     });
+
+                    // 在被控机当前目录下新建文件夹
                     ui.horizontal(|ui| {
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.file_remote)
-                                .hint_text("被控机落盘路径（留空 → Downloads）")
-                                .desired_width(300.0),
+                            egui::TextEdit::singleline(&mut self.fs_newdir)
+                                .hint_text("新文件夹名")
+                                .desired_width(140.0),
                         );
-                        if ui.add_enabled(ready, egui::Button::new("发送")).clicked() {
-                            let path = self.file_local.trim().to_string();
-                            if path.is_empty() {
-                                self.toast("先选一个本机文件", pal().warn);
-                            } else {
-                                match std::fs::read(&path) {
-                                    Ok(bytes) => {
-                                        use base64::Engine;
-                                        let name = self.file_remote.trim().to_string();
-                                        let name = if name.is_empty() {
-                                            std::path::Path::new(&path)
-                                                .file_name()
-                                                .map(|s| s.to_string_lossy().to_string())
-                                                .unwrap_or_else(|| "file".into())
+                        let name = self.fs_newdir.trim().to_string();
+                        if ui
+                            .add_enabled(ready && !name.is_empty(), egui::Button::new("新建文件夹"))
+                            .clicked()
+                        {
+                            let parent = self.fs_path.clone();
+                            if let Some(service) = &self.service {
+                                service.agent_more(serde_json::json!({
+                                    "cmd": "agent", "action": "mkdir",
+                                    "path": parent, "name": name
+                                }));
+                            }
+                            self.fs_newdir.clear();
+                            self.fs_request_dir(&parent);
+                        }
+                    });
+
+                    // 目录内容
+                    let entries = self.fs_list.as_ref().map(|l| l.entries.clone()).unwrap_or_default();
+                    let mut sel = self.fs_sel.clone();
+                    let mut enter_dir: Option<String> = None;
+                    let mut take_back: Option<String> = None;
+                    ui.push_id("kou-fs-list", |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(210.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if let Some(e) = &self.fs_err {
+                                    ui.label(RichText::new(e).size(10.5).color(pal().warn));
+                                }
+                                if entries.is_empty() && self.fs_err.is_none() {
+                                    ui.label(
+                                        RichText::new("这个目录是空的（或还没连上被控机）")
+                                            .size(10.5)
+                                            .color(pal().dim),
+                                    );
+                                }
+                                for ent in &entries {
+                                    let text = if ent.dir {
+                                        format!("{}/", ent.name)
+                                    } else {
+                                        format!("{}   {}", ent.name, human_size(ent.size))
+                                    };
+                                    let is_sel = sel.as_deref() == Some(ent.name.as_str());
+                                    let r = ui.selectable_label(
+                                        is_sel,
+                                        RichText::new(text).size(11.5).color(if ent.dir {
+                                            pal().accent
                                         } else {
-                                            name
-                                        };
-                                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                                        if let Some(service) = &self.service {
-                                            service.agent_more(serde_json::json!({
-                                                "cmd": "agent", "action": "file_put",
-                                                "name": name, "data": b64
-                                            }));
-                                        }
-                                        self.toast(format!("正在发送 {}（{} KB）", name, bytes.len() / 1024), pal().accent);
+                                            pal().text
+                                        }),
+                                    );
+                                    if r.clicked() {
+                                        sel = Some(ent.name.clone());
                                     }
-                                    Err(e) => self.toast(format!("读不到文件：{e}"), pal().warn),
+                                    if r.double_clicked() {
+                                        if ent.dir {
+                                            enter_dir = Some(remote_join(&self.fs_path, &ent.name));
+                                        } else {
+                                            take_back = Some(remote_join(&self.fs_path, &ent.name));
+                                        }
+                                    }
                                 }
-                            }
-                        }
+                            });
                     });
-                    ui.separator();
-                    ui.label(RichText::new("被控机 → 主控").size(11.0).color(pal().text).strong());
+                    self.fs_sel = sel;
+
+                    if let Some(p) = enter_dir {
+                        self.fs_request_dir(&p);
+                    }
+
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.file_remote)
-                                .hint_text("被控机上的文件绝对路径（如 C:\\Users\\me\\a.txt）")
-                                .desired_width(300.0),
-                        );
-                        if ui.add_enabled(ready, egui::Button::new("取回")).clicked() {
-                            let name = self.file_remote.trim().to_string();
-                            if name.is_empty() {
-                                self.toast("先填被控机上的文件路径", pal().warn);
-                            } else {
+                        let sel_name = self.fs_sel.clone();
+                        let can_take = ready && sel_name.is_some();
+                        if ui
+                            .add_enabled(can_take, egui::Button::new("取回选中"))
+                            .clicked()
+                        {
+                            if let Some(n) = sel_name {
+                                let full = remote_join(&self.fs_path, &n);
                                 if let Some(service) = &self.service {
-                                    service.agent_more(serde_json::json!({"cmd": "agent", "action": "file_get", "name": name}));
+                                    service.agent_more(serde_json::json!({
+                                        "cmd": "agent", "action": "file_get", "name": full
+                                    }));
                                 }
-                                self.toast("已请求取回，收齐后点「保存到下载」", pal().accent);
+                                self.toast(format!("已请求取回 {n}"), pal().accent);
                             }
                         }
-                    });
-                    if let Some((name, bytes)) = ag.as_ref().and_then(|a| a.file.clone()) {
-                        ui.horizontal(|ui| {
+                        if let Some(p) = take_back {
+                            if let Some(service) = &self.service {
+                                service.agent_more(serde_json::json!({
+                                    "cmd": "agent", "action": "file_get", "name": p
+                                }));
+                            }
+                            self.toast("已请求取回（双击的文件）", pal().accent);
+                        }
+                        if let Some((name, bytes)) = ag.as_ref().and_then(|a| a.file.clone()) {
                             ui.label(
-                                RichText::new(format!("已收齐：{name}（{} KB）", bytes / 1024))
+                                RichText::new(format!("已收齐：{name}（{}）", human_size(bytes)))
                                     .size(10.5)
                                     .color(pal().accent),
                             );
-                            if ui.small_button("保存到下载").clicked() {
-                                let dir = std::env::var("HOME")
-                                    .ok()
-                                    .map(|h| format!("{h}/Downloads"))
-                                    .unwrap_or_else(|| ".".into());
-                                if let Some(service) = &self.service {
-                                    service.agent_more(serde_json::json!({
-                                        "cmd": "agent", "action": "file_take", "dir": dir
-                                    }));
+                            if ui.button("另存为…").clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name(&name)
+                                    .save_file()
+                                {
+                                    if let Some(service) = &self.service {
+                                        service.agent_more(serde_json::json!({
+                                            "cmd": "agent", "action": "file_take",
+                                            "path": path.to_string_lossy()
+                                        }));
+                                    }
+                                    self.toast(
+                                        format!("已保存到 {}", path.to_string_lossy()),
+                                        pal().accent,
+                                    );
                                 }
-                                self.toast("已保存到 ~/Downloads", pal().accent);
                             }
-                        });
+                        }
+                    });
+                    if let Some(e) = ag.as_ref().and_then(|a| a.error.clone()) {
+                        ui.label(RichText::new(e).size(10.0).color(pal().warn));
                     }
+
+                    ui.separator();
+
+                    // ── 主控 → 被控机：目标就是上面正在看的这个目录 ──
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("主控 → 被控机")
+                                .size(11.0)
+                                .color(pal().text)
+                                .strong(),
+                        );
+                        let dest = if self.fs_path.is_empty() {
+                            "被控机 用户目录".to_string()
+                        } else {
+                            self.fs_path.clone()
+                        };
+                        ui.label(RichText::new(format!("发送到 {dest}")).size(10.5).color(pal().dim));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("选择文件…").clicked() {
+                            if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                                for p in paths {
+                                    if !self.fs_local.contains(&p) {
+                                        self.fs_local.push(p);
+                                    }
+                                }
+                            }
+                        }
+                        if ui.button("选择文件夹…").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                let mut got = Vec::new();
+                                collect_files(&dir, &mut got, 0);
+                                let n = got.len();
+                                for p in got {
+                                    if !self.fs_local.contains(&p) {
+                                        self.fs_local.push(p);
+                                    }
+                                }
+                                self.toast(format!("从文件夹收了 {n} 个文件"), pal().accent);
+                            }
+                        }
+                        if ui.add_enabled(!self.fs_local.is_empty(), egui::Button::new("清空")).clicked() {
+                            self.fs_local.clear();
+                        }
+                    });
+
+                    if !self.fs_local.is_empty() {
+                        let total: u64 = self
+                            .fs_local
+                            .iter()
+                            .filter_map(|p| std::fs::metadata(p).ok())
+                            .map(|m| m.len())
+                            .sum();
+                        ui.label(
+                            RichText::new(format!(
+                                "已选 {} 个文件（{}）",
+                                self.fs_local.len(),
+                                human_size(total)
+                            ))
+                            .size(10.5)
+                            .color(pal().text),
+                        );
+                        let mut drop_idx: Option<usize> = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("kou-fs-local")
+                            .max_height(90.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for (i, p) in self.fs_local.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("×").clicked() {
+                                            drop_idx = Some(i);
+                                        }
+                                        let name = p
+                                            .file_name()
+                                            .map(|s| s.to_string_lossy().to_string())
+                                            .unwrap_or_else(|| p.to_string_lossy().to_string());
+                                        ui.label(RichText::new(name).size(10.5).color(pal().dim));
+                                    });
+                                }
+                            });
+                        if let Some(i) = drop_idx {
+                            self.fs_local.remove(i);
+                        }
+                        if ui
+                            .add_enabled(ready, egui::Button::new("发送"))
+                            .clicked()
+                        {
+                            let dest = self.fs_path.clone();
+                            let mut ok = 0usize;
+                            let mut failed: Vec<String> = Vec::new();
+                            for p in &self.fs_local {
+                                let name = p
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "file".into());
+                                let target = remote_join(&dest, &name);
+                                match std::fs::read(p) {
+                                    Ok(bytes) => {
+                                        use base64::Engine;
+                                        let b64 = base64::engine::general_purpose::STANDARD
+                                            .encode(&bytes);
+                                        if let Some(service) = &self.service {
+                                            service.agent_more(serde_json::json!({
+                                                "cmd": "agent", "action": "file_put",
+                                                "name": target, "data": b64
+                                            }));
+                                        }
+                                        ok += 1;
+                                    }
+                                    Err(e) => failed.push(format!("{name}：{e}")),
+                                }
+                            }
+                            if failed.is_empty() {
+                                self.toast(format!("已发 {ok} 个文件"), pal().accent);
+                                self.fs_local.clear();
+                                self.fs_request_dir(&dest);
+                            } else {
+                                self.toast(format!("{ok} 个已发，{} 个失败", failed.len()), pal().warn);
+                            }
+                        }
+                    }
+
                     ui.separator();
                     ui.label(
-                        RichText::new("被控机 agent 需要加 --allow-fs 启动才允许收发文件")
+                        RichText::new("被控机 agent 需要 --allow-fs 启动才允许浏览目录和收发文件")
                             .size(10.0)
                             .color(pal().dim),
                     );
                 });
             self.show_files = open;
         }
+    }
+
+    /// 让被控机列一个目录（文件浏览器的"进入目录"动作）。
+    fn fs_request_dir(&mut self, path: &str) {
+        self.fs_path_edit = path.to_string();
+        if let Some(service) = &self.service {
+            service.agent_more(serde_json::json!({
+                "cmd": "agent", "action": "ls", "path": path
+            }));
+        }
+        self.fs_sel = None;
     }
 
     fn menu_notes(&mut self, ui: &mut egui::Ui) {
@@ -3261,6 +3528,8 @@ impl App {
                 }
                 if ui.add_enabled(ready, egui::Button::new("文件…").small()).clicked() {
                     self.show_files = true;
+                    let p = self.fs_path.clone();
+                    self.fs_request_dir(&p);
                 }
             });
         }
@@ -4292,5 +4561,57 @@ fn short(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         format!("{}…", chars[..max].iter().collect::<String>())
+    }
+}
+
+// ————————————————— 文件传输小工具 —————————————————
+
+/// 人看的大小：1.2 MB / 340 KB。
+fn human_size(n: u64) -> String {
+    const K: f64 = 1024.0;
+    let f = n as f64;
+    if f < K {
+        format!("{n} B")
+    } else if f < K * K {
+        format!("{:.1} KB", f / K)
+    } else if f < K * K * K {
+        format!("{:.1} MB", f / K / K)
+    } else {
+        format!("{:.2} GB", f / K / K / K)
+    }
+}
+
+/// 拼被控机路径：Windows 用反斜杠，其它用斜杠；目录已带分隔符就不再补。
+fn remote_join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        // 空 = 被控机默认落盘位置（agent 侧会落到 Downloads）
+        return name.to_string();
+    }
+    let sep = if dir.contains('\\') || dir.contains(':') {
+        "\\"
+    } else {
+        "/"
+    };
+    if dir.ends_with('\\') || dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}{sep}{name}")
+    }
+}
+
+/// 选了一个文件夹之后，把里面所有文件摊平（限深 8 层、最多 2000 个，防手抖选到根目录）。
+fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: usize) {
+    if depth > 8 || out.len() >= 2000 {
+        return;
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                collect_files(&p, out, depth + 1);
+            } else if out.len() < 2000 {
+                out.push(p);
+            }
+        }
     }
 }

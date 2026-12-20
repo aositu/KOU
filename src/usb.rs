@@ -155,6 +155,8 @@ pub struct AgentState {
     pub ime: Vec<String>,
     /// 最近收齐的文件：(文件名, 字节数)。
     pub file: Option<(String, u64)>,
+    /// 被控机当前目录列表（文件浏览器用）。
+    pub ls: Option<crate::agent::DirListing>,
 }
 
 pub struct Shared {

@@ -53,6 +53,29 @@ pub struct PeerInfo {
     pub clips_out: u64,
 }
 
+/// 被控机目录里的一个条目。
+#[derive(Clone, Debug, Default)]
+pub struct DirEntry {
+    pub name: String,
+    pub dir: bool,
+    pub size: u64,
+}
+
+/// 一次「列目录」的结果。
+///
+/// 参考 RustDesk 的 FileManager：远端不是让用户敲绝对路径，而是像本地资源管理器一样
+/// 一层层点进去。主控只要给出 path，被控机回 path / parent / entries 三件套，
+/// UI 就能画面包屑和"上一级"，永远不需要用户手打 `C:\Users\...`。
+#[derive(Clone, Debug, Default)]
+pub struct DirListing {
+    pub path: String,
+    pub parent: Option<String>,
+    pub entries: Vec<DirEntry>,
+    pub err: Option<String>,
+    /// 请求 id：UI 用它判断这条回包是不是自己刚发的那次（避免旧回包覆盖新目录）。
+    pub id: u64,
+}
+
 /// 给 UI / 网页看的状态快照。
 #[derive(Clone, Debug, Default)]
 pub struct AgentInfo {
@@ -98,6 +121,8 @@ pub struct AgentHub {
     next_id: AtomicU64,
     /// 输入法体检 / 修复输出。
     ime: Mutex<Vec<String>>,
+    /// 最近一次「列目录」结果（被控机回包）。
+    ls: Mutex<Option<DirListing>>,
 }
 
 impl AgentHub {
@@ -120,6 +145,7 @@ impl AgentHub {
             blocked: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             ime: Mutex::new(Vec::new()),
+            ls: Mutex::new(None),
         })
     }
 
@@ -375,6 +401,54 @@ impl AgentHub {
                         log::info!("被控机已直输 {n} 字");
                     }
                 }
+                Some("ls") => {
+                    let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let path = msg
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let parent = msg
+                        .get("parent")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let err = msg
+                        .get("err")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let mut entries: Vec<DirEntry> = msg
+                        .get("entries")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|e| DirEntry {
+                                    name: e
+                                        .get("name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    dir: e.get("dir").and_then(|v| v.as_bool()).unwrap_or(false),
+                                    size: e.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    entries.sort_by(|a, b| {
+                        b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    });
+                    if let Some(e) = &err {
+                        log::warn!("被控机列目录失败：{e}");
+                    }
+                    if let Ok(mut g) = self.ls.lock() {
+                        *g = Some(DirListing { path, parent, entries, err, id });
+                    }
+                }
+                Some("mkdir") => {
+                    let ok = msg.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if let Ok(mut g) = self.shell_out.lock() {
+                        g.push(if ok { "已新建文件夹".into() } else { "新建文件夹失败".into() });
+                    }
+                }
                 Some("file_ack") => {
                     let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("?");
                     let bytes = msg.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -561,6 +635,27 @@ impl AgentHub {
     pub fn request_file(&self, name: &str) -> usize {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.send_all(json!({"cmd": "file_get", "id": id, "name": name}).to_string())
+    }
+
+    /// 让被控机列一个目录。`path` 留空 → 被控机用户主目录（agent 自己兜底）。
+    pub fn list_dir(&self, path: &str) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.send_all(json!({"cmd": "ls", "id": id, "path": path}).to_string());
+        id
+    }
+
+    /// 在被控机上新建文件夹（`parent` 下建 `name`）。
+    pub fn make_dir(&self, parent: &str, name: &str) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.send_all(
+            json!({"cmd": "mkdir", "id": id, "path": parent, "name": name}).to_string(),
+        );
+        id
+    }
+
+    /// UI 读最近一次列目录结果。
+    pub fn dir_listing(&self) -> Option<DirListing> {
+        self.ls.lock().ok().and_then(|g| g.clone())
     }
 
     /// 看一眼最近收齐的文件（不取走），给 UI 显示名字和大小。
