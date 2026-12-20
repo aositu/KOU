@@ -34,17 +34,47 @@ use crate::video::{self, CameraEntry, VideoLink, VideoSource};
 /// 正好盖在贴顶的浮层上；留出这段空间，浮层永远是完整的。
 const MENU_BAR_INSET: f32 = 40.0;
 
+/// 最近一次"有下拉菜单正在画"的时间戳（毫秒）。
+///
+/// `Context::any_popup_open()` 依赖当前 pass 的 layer 状态，在帧开头
+/// （我们要决定顶栏画不画的时候）还没被菜单填上，返回 false；
+/// 结果就是鼠标一离开顶部，顶栏以为没菜单而收起，菜单跟着被销毁。
+/// 所以自己记一个时间戳：只要菜单还在画就刷新，顶栏据此判断"菜单还开着"。
+static MENU_ALIVE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn mark_menu_alive() {
+    MENU_ALIVE_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn menu_alive_recent() -> bool {
+    let t = MENU_ALIVE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    t != 0 && now_ms().saturating_sub(t) < 200
+}
+
 /// 鼠标离开下拉菜单就关掉（egui 默认只在点别处时关，鼠标滑走会一直挂着）。
 ///
 /// 判两块矩形：菜单本身，以及屏幕顶部顶栏所在的那一条。
 /// 顶部条带算"还在"是因为从按钮滑到菜单、或者菜单两边晃一下时不该判成离开；
 /// 一旦移到画面里就立刻关。
 fn close_menu_on_leave(ui: &egui::Ui) {
+    // 这一帧菜单确实在画 —— 给顶栏一个"别收"的信号
+    mark_menu_alive();
     let ctx = ui.ctx();
     let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else {
         return;
     };
     let menu = ui.min_rect().expand(8.0);
+    // 菜单布局还没完成（矩形还没撑开）时不能拿来判，否则刚打开就被自己关掉
+    if menu.width() < 40.0 || menu.height() < 20.0 {
+        return;
+    }
     let content = ctx.content_rect();
     let strip = egui::Rect::from_min_max(
         content.left_top(),
@@ -1779,7 +1809,7 @@ impl App {
             .unwrap_or(false);
         // 下拉菜单打开时必须把顶栏钉住：否则鼠标往下一移到菜单上，
         // 顶栏先判定"鼠标离开顶部"收起，连带把菜单一起带走——三角菜单永远点不中。
-        let menu_open = ctx.any_popup_open();
+        let menu_open = ctx.any_popup_open() || menu_alive_recent();
         let now = std::time::Instant::now();
         let want = if over_bar || menu_open {
             self.fs_bar_hide_at = None;
