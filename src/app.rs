@@ -118,6 +118,8 @@ pub struct App {
 
     // —— 视频 ——
     video: Option<VideoSource>,
+    /// 最近一次指针位置：滚轮要不要发给被控机，要看它落在哪个区域。
+    pointer_pos: Option<egui::Pos2>,
     pub cameras: Vec<CameraEntry>,
     cam_sel: usize,
     texture: Option<egui::TextureHandle>,
@@ -194,6 +196,7 @@ impl App {
             auto_video_pending: true,
             next_reconnect: None,
             video: None,
+            pointer_pos: None,
             cameras: Vec::new(),
             cam_sel: 0,
             texture: None,
@@ -830,6 +833,16 @@ impl App {
         if !self.connected() || !self.mouse_enabled {
             return;
         }
+        // 指针在侧栏/工具栏上滚动是「看界面」，不是「滚被控机」。
+        // 不判这个的话，用户在侧栏往下翻设置，被控机那边也跟着滚。
+        let over_video = self
+            .video_rect
+            .zip(self.pointer_pos)
+            .map(|(r, p)| r.contains(p))
+            .unwrap_or(false);
+        if !over_video && !self.rel_mode {
+            return;
+        }
         if lines.abs() < 1.0 && lines != 0.0 {
             // 触控板像素级滚动：累到 1 格再发
             self.wheel_accum += if lines > 0.0 { 1 } else { -1 };
@@ -1087,6 +1100,8 @@ impl App {
 
     pub fn paint(&mut self, ui: &mut egui::Ui, window: &Window) {
         self.text_focus = false;
+        // 记下指针位置：滚轮要先判断"指针在画面里还是在侧栏上"
+        self.pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
         // 全屏时顶栏默认让位给画面：鼠标移到屏幕顶部边缘才以浮层浮出来，
         // 不推挤画面（带外管理大多时间是在"看画面"，顶栏常驻只会挡内容）。
         // 勾了「全屏时常显顶栏」就照常占一行。
