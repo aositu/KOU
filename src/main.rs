@@ -717,6 +717,17 @@ impl GlWindow {
 #[derive(Debug)]
 enum KvmEvent {
     Redraw(Duration),
+    /// 原生菜单栏点了一下（动作在 AppKit 的 runloop 里产生，只能这样转回来）
+    Menu(kou::MenuAction),
+}
+
+impl Clone for KvmEvent {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Redraw(d) => Self::Redraw(*d),
+            Self::Menu(a) => Self::Menu(*a),
+        }
+    }
 }
 
 struct KvmApp {
@@ -766,6 +777,15 @@ impl ApplicationHandler<KvmEvent> for KvmApp {
         };
 
         let egui_glow = egui_glow::EguiGlow::new(event_loop, Arc::clone(&gl), None, None, true);
+
+        // macOS 顶部菜单栏：沉浸模式下画面里没有任何入口，菜单栏是唯一退路
+        #[cfg(target_os = "macos")]
+        {
+            let proxy = self.proxy.clone();
+            kou::macos_menu::install(move |action| {
+                let _ = proxy.send_event(KvmEvent::Menu(action));
+            });
+        }
         let ctx = egui_glow.egui_ctx.clone();
         install_fonts(&ctx);
         app::apply_theme(&ctx);
@@ -908,6 +928,16 @@ impl ApplicationHandler<KvmEvent> for KvmApp {
     }
 
     fn user_event(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop, event: KvmEvent) {
+        if let KvmEvent::Menu(action) = event {
+            if let (Some(app), Some(gl)) = (self.app.as_mut(), self.gl_window.as_ref()) {
+                match action {
+                    kou::MenuAction::ToggleFullscreen => app.toggle_fullscreen(gl.window()),
+                    kou::MenuAction::ToggleImmersive => app.toggle_immersive(gl.window()),
+                    kou::MenuAction::ToggleSidebar => app.toggle_side_panel(),
+                }
+            }
+            return;
+        }
         match event {
             KvmEvent::Redraw(delay) => {
                 self.repaint_delay = delay;
@@ -915,6 +945,7 @@ impl ApplicationHandler<KvmEvent> for KvmApp {
                     gl.window().request_redraw();
                 }
             }
+            KvmEvent::Menu(_) => {} // 上面已处理
         }
     }
 

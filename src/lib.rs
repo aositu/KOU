@@ -9,6 +9,17 @@
 //! macOS/Linux 实现，Windows 上只发布被控机端 `kou-agent`（见 .github/workflows/build-agent.yml）。
 
 pub mod agent;
+
+/// macOS 菜单栏 / 应用内热键共用的动作名。
+#[derive(Clone, Copy, Debug)]
+pub enum MenuAction {
+    ToggleFullscreen,
+    ToggleImmersive,
+    ToggleSidebar,
+}
+
+#[cfg(target_os = "macos")]
+pub mod macos_menu;
 pub mod clipboard;
 
 #[cfg(not(windows))]

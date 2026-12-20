@@ -1213,7 +1213,7 @@ impl App {
     }
 
     pub fn toggle_fullscreen(&mut self, window: &Window) {
-        self.fullscreen = !self.fullscreen;
+        self.fullscreen = window.fullscreen().is_none();
         log::info!(
             "全屏：{}（顶栏{}）",
             if self.fullscreen { "开" } else { "关" },
@@ -1236,9 +1236,14 @@ impl App {
     pub fn toggle_immersive(&mut self, window: &Window) {
         self.immersive = !self.immersive;
         if self.immersive {
-            if !self.fullscreen {
+            // 以窗口真实状态为准：内部 fullscreen 标志可能和系统状态不同步
+            // （比如从菜单栏进入、或系统空间切换被打断），否则会出现"沉浸了但没全屏"
+            log::debug!("进入沉浸：窗口当前全屏状态 = {:?}", window.fullscreen().is_some());
+            if window.fullscreen().is_none() {
                 self.fullscreen = true;
                 window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+            } else {
+                self.fullscreen = true;
             }
             self.fs_bar_shown = false;
             // 提示只留画面底部那一条（顶部 toast 会和它重复）
@@ -1632,6 +1637,13 @@ impl App {
     pub fn paint(&mut self, ui: &mut egui::Ui, window: &Window) {
         // 主题：auto 时跟着系统深浅色走，改配置也立刻生效
         sync_theme(ui.ctx(), &self.config.theme);
+        // 每帧校正一次全屏状态：系统侧的全屏空间切换不一定都送到我们手里
+        // （比如从系统菜单栏操作、多显示器切换被打断），一旦内部标志和窗口真实
+        // 状态脱节，就会出现"既没全屏、又把顶栏和状态条全收掉"的死局。
+        let real_fs = window.fullscreen().is_some();
+        if real_fs != self.fullscreen {
+            self.sync_fullscreen(real_fs);
+        }
         self.text_focus = false;
         // 记下指针位置：滚轮要先判断"指针在画面里还是在侧栏上"
         self.pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
@@ -4037,6 +4049,10 @@ impl App {
                 });
             });
         }
+        // 沉浸模式下 Esc 直接退：比记快捷键更顺手（提示条上也写它）
+        if self.ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.immersive {
+            self.toggle_immersive(window);
+        }
         if self.ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.rel_mode {
             self.exit_relative();
             let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
@@ -4243,7 +4259,7 @@ impl App {
                     } else {
                         "Ctrl+Shift+I"
                     };
-                    let text = format!("沉浸模式 · 按 {key} 退出");
+                    let text = format!("沉浸模式 · 按 {key} 或 Esc 退出");
                     let galley = ui.painter().layout_no_wrap(
                         text,
                         egui::FontId::proportional(14.5),
