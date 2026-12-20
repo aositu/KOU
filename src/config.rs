@@ -116,7 +116,7 @@ impl Default for Config {
             key_hold_ms: 40,
             show_side: true,
             fs_pin_bar: false,
-            fs_bar_hide_ms: 1200,
+            fs_bar_hide_ms: 0,
             web_enabled: false,
             web_port: 7788,
             web_token: String::new(),
@@ -246,7 +246,7 @@ impl Config {
         if !matches!(self.ui_mode.as_str(), "sidebar" | "toolbar") {
             self.ui_mode = "sidebar".into();
         }
-        self.fs_bar_hide_ms = self.fs_bar_hide_ms.clamp(200, 5000);
+        self.fs_bar_hide_ms = self.fs_bar_hide_ms.min(5000);
         if !matches!(self.theme.as_str(), "auto" | "dark" | "light") {
             self.theme = "auto".into();
         }

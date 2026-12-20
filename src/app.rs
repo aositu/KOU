@@ -34,6 +34,27 @@ use crate::video::{self, CameraEntry, VideoLink, VideoSource};
 /// 正好盖在贴顶的浮层上；留出这段空间，浮层永远是完整的。
 const MENU_BAR_INSET: f32 = 40.0;
 
+/// 鼠标离开下拉菜单就关掉（egui 默认只在点别处时关，鼠标滑走会一直挂着）。
+///
+/// 判两块矩形：菜单本身，以及屏幕顶部顶栏所在的那一条。
+/// 顶部条带算"还在"是因为从按钮滑到菜单、或者菜单两边晃一下时不该判成离开；
+/// 一旦移到画面里就立刻关。
+fn close_menu_on_leave(ui: &egui::Ui) {
+    let ctx = ui.ctx();
+    let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let menu = ui.min_rect().expand(8.0);
+    let content = ctx.content_rect();
+    let strip = egui::Rect::from_min_max(
+        content.left_top(),
+        egui::pos2(content.right(), content.top() + 130.0),
+    );
+    if !menu.contains(p) && !strip.contains(p) {
+        ui.close();
+    }
+}
+
 // ── 配色 ─────────────────────────────────────────────────────────────
 // 深浅两套，运行时按主题切换（原来是一组写死的 const，只能用深色）。
 #[derive(Clone, Copy)]
@@ -1773,12 +1794,16 @@ impl App {
                 false
             }
         } else if self.fs_bar_shown {
-            // 刚离开顶栏：按配置再撑一会儿（默认 1.2s），够滑回顶栏或滑到下拉菜单上
-            let hold = Duration::from_millis(self.config.fs_bar_hide_ms.clamp(200, 5000));
-            let at = now + hold;
-            self.fs_bar_hide_at = Some(at);
-            ctx.request_repaint_after(hold);
-            true
+            // 刚离开顶栏：默认立刻收（0ms），要留余量可在设置里调大
+            let hold = Duration::from_millis(self.config.fs_bar_hide_ms.min(5000));
+            if hold.is_zero() {
+                false
+            } else {
+                let at = now + hold;
+                self.fs_bar_hide_at = Some(at);
+                ctx.request_repaint_after(hold);
+                true
+            }
         } else {
             false
         };
@@ -1887,12 +1912,30 @@ impl App {
                 }
                 ui.separator();
 
-                ui.menu_button("显示 ▾", |ui| self.menu_display(ui, window));
-                ui.menu_button("键盘 ▾", |ui| self.menu_keyboard(ui, window));
-                ui.menu_button("剪贴板 ▾", |ui| self.menu_clip(ui));
-                ui.menu_button("USB ▾", |ui| self.menu_usb(ui));
-                ui.menu_button("被控机 ▾", |ui| self.menu_target(ui));
-                ui.menu_button("笔记 ▾", |ui| self.menu_notes(ui));
+                ui.menu_button("显示 ▾", |ui| {
+                    self.menu_display(ui, window);
+                    close_menu_on_leave(ui);
+                });
+                ui.menu_button("键盘 ▾", |ui| {
+                    self.menu_keyboard(ui, window);
+                    close_menu_on_leave(ui);
+                });
+                ui.menu_button("剪贴板 ▾", |ui| {
+                    self.menu_clip(ui);
+                    close_menu_on_leave(ui);
+                });
+                ui.menu_button("USB ▾", |ui| {
+                    self.menu_usb(ui);
+                    close_menu_on_leave(ui);
+                });
+                ui.menu_button("被控机 ▾", |ui| {
+                    self.menu_target(ui);
+                    close_menu_on_leave(ui);
+                });
+                ui.menu_button("笔记 ▾", |ui| {
+                    self.menu_notes(ui);
+                    close_menu_on_leave(ui);
+                });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let close = egui::Button::new(
@@ -2901,13 +2944,13 @@ impl App {
                 .add(
                     egui::DragValue::new(&mut ms)
                         .speed(50.0)
-                        .range(200..=5000)
+                        .range(0..=5000)
                         .suffix(" ms"),
                 )
                 .on_hover_text("全屏时鼠标离开顶部后，顶栏还停留多久（嫌收太快就调大）")
                 .changed()
             {
-                self.config.fs_bar_hide_ms = ms.clamp(200, 5000);
+                self.config.fs_bar_hide_ms = ms.min(5000);
                 self.save_config();
             }
         });
