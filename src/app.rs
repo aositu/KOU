@@ -34,57 +34,144 @@ use crate::video::{self, CameraEntry, VideoLink, VideoSource};
 /// 正好盖在贴顶的浮层上；留出这段空间，浮层永远是完整的。
 const MENU_BAR_INSET: f32 = 40.0;
 
-const ACCENT: Color32 = Color32::from_rgb(0x4C, 0xC2, 0xA0);
-const WARN: Color32 = Color32::from_rgb(0xE6, 0xA2, 0x3C);
-const BAD: Color32 = Color32::from_rgb(0xE0, 0x5A, 0x5A);
-const DIM: Color32 = Color32::from_rgb(0x8A, 0x90, 0x99);
+// ── 配色 ─────────────────────────────────────────────────────────────
+// 深浅两套，运行时按主题切换（原来是一组写死的 const，只能用深色）。
+#[derive(Clone, Copy)]
+pub struct Pal {
+    pub accent: Color32,
+    pub warn: Color32,
+    pub bad: Color32,
+    pub dim: Color32,
+    pub bg: Color32,
+    pub panel: Color32,
+    pub card: Color32,
+    pub card_hi: Color32,
+    pub line: Color32,
+    pub text: Color32,
+    /// 输入框、代码块这类"最深/最亮"的底
+    pub extreme: Color32,
+    /// 视频画布底色：两种主题下都保持深色，画面才有画框感
+    pub video: Color32,
+}
 
-// 配色（深色单色系，靠亮度分层）
-const BG: Color32 = Color32::from_rgb(0x10, 0x12, 0x16);
-const PANEL: Color32 = Color32::from_rgb(0x17, 0x1a, 0x1f);
-const CARD: Color32 = Color32::from_rgb(0x1e, 0x22, 0x28);
-const CARD_HI: Color32 = Color32::from_rgb(0x27, 0x2c, 0x34);
-const LINE: Color32 = Color32::from_rgb(0x2b, 0x31, 0x3a);
-const TEXT: Color32 = Color32::from_rgb(0xdd, 0xe3, 0xea);
+const DARK_PAL: Pal = Pal {
+    accent: Color32::from_rgb(0x4C, 0xC2, 0xA0),
+    warn: Color32::from_rgb(0xE6, 0xA2, 0x3C),
+    bad: Color32::from_rgb(0xE0, 0x5A, 0x5A),
+    dim: Color32::from_rgb(0x8A, 0x90, 0x99),
+    bg: Color32::from_rgb(0x10, 0x12, 0x16),
+    panel: Color32::from_rgb(0x17, 0x1a, 0x1f),
+    card: Color32::from_rgb(0x1e, 0x22, 0x28),
+    card_hi: Color32::from_rgb(0x27, 0x2c, 0x34),
+    line: Color32::from_rgb(0x2b, 0x31, 0x3a),
+    text: Color32::from_rgb(0xdd, 0xe3, 0xea),
+    extreme: Color32::from_rgb(0x0c, 0x0e, 0x11),
+    video: Color32::from_rgb(0x12, 0x13, 0x16),
+};
 
-/// 全局主题：统一底色、圆角、间距、控件配色。
-pub fn apply_theme(ctx: &egui::Context) {
-    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
-    style.visuals = egui::Visuals::dark();
+const LIGHT_PAL: Pal = Pal {
+    accent: Color32::from_rgb(0x0E, 0x7C, 0x62),
+    warn: Color32::from_rgb(0xA8, 0x66, 0x0B),
+    bad: Color32::from_rgb(0xC0, 0x33, 0x33),
+    dim: Color32::from_rgb(0x69, 0x72, 0x7E),
+    bg: Color32::from_rgb(0xF2, 0xF4, 0xF7),
+    panel: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    card: Color32::from_rgb(0xF7, 0xF9, 0xFB),
+    card_hi: Color32::from_rgb(0xEA, 0xEF, 0xF4),
+    line: Color32::from_rgb(0xDC, 0xE2, 0xE8),
+    text: Color32::from_rgb(0x1D, 0x23, 0x2B),
+    extreme: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    video: Color32::from_rgb(0x12, 0x13, 0x16),
+};
+
+static IS_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// 当前主题的一套颜色。绘制代码里所有颜色都从这里取，别再写死。
+#[inline]
+pub fn pal() -> Pal {
+    if IS_DARK.load(std::sync::atomic::Ordering::Relaxed) {
+        DARK_PAL
+    } else {
+        LIGHT_PAL
+    }
+}
+
+#[inline]
+pub fn is_dark() -> bool {
+    IS_DARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 按深/浅生成一套 egui 样式。两套都装进 Context，egui 自己按当前主题挑。
+fn build_style(dark: bool) -> egui::Style {
+    let p = if dark { DARK_PAL } else { LIGHT_PAL };
+    let mut style = if dark {
+        (*egui::Context::default().style_of(egui::Theme::Dark)).clone()
+    } else {
+        (*egui::Context::default().style_of(egui::Theme::Light)).clone()
+    };
+    style.visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
     let v = &mut style.visuals;
-    v.panel_fill = BG;
-    v.window_fill = PANEL;
-    v.extreme_bg_color = Color32::from_rgb(0x0c, 0x0e, 0x11);
-    v.faint_bg_color = CARD;
-    v.override_text_color = Some(TEXT);
-    v.widgets.noninteractive.bg_fill = PANEL;
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, LINE);
-    v.widgets.inactive.bg_fill = CARD;
-    v.widgets.inactive.weak_bg_fill = CARD;
-    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, LINE);
-    v.widgets.hovered.bg_fill = CARD_HI;
-    v.widgets.hovered.weak_bg_fill = CARD_HI;
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.6));
-    v.widgets.active.bg_fill = ACCENT.gamma_multiply(0.35);
-    v.widgets.active.weak_bg_fill = ACCENT.gamma_multiply(0.35);
-    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+    v.panel_fill = p.bg;
+    v.window_fill = p.panel;
+    v.extreme_bg_color = p.extreme;
+    v.faint_bg_color = p.card;
+    v.override_text_color = Some(p.text);
+    v.widgets.noninteractive.bg_fill = p.panel;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, p.line);
+    v.widgets.inactive.bg_fill = p.card;
+    v.widgets.inactive.weak_bg_fill = p.card;
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, p.line);
+    v.widgets.hovered.bg_fill = p.card_hi;
+    v.widgets.hovered.weak_bg_fill = p.card_hi;
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, p.accent.gamma_multiply(0.6));
+    v.widgets.active.bg_fill = p.accent.gamma_multiply(if dark { 0.35 } else { 0.22 });
+    v.widgets.active.weak_bg_fill = p.accent.gamma_multiply(if dark { 0.35 } else { 0.22 });
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, p.accent);
     let r = egui::CornerRadius::same(7);
     v.widgets.inactive.corner_radius = r;
     v.widgets.hovered.corner_radius = r;
     v.widgets.active.corner_radius = r;
     v.widgets.open.corner_radius = r;
     v.widgets.noninteractive.corner_radius = r;
-    v.selection.bg_fill = ACCENT.gamma_multiply(0.32);
-    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+    v.selection.bg_fill = p.accent.gamma_multiply(if dark { 0.32 } else { 0.20 });
+    v.selection.stroke = egui::Stroke::new(1.0, p.accent);
     v.window_corner_radius = egui::CornerRadius::same(12);
-    v.window_stroke = egui::Stroke::new(1.0, LINE);
+    v.window_stroke = egui::Stroke::new(1.0, p.line);
     v.menu_corner_radius = egui::CornerRadius::same(8);
     style.spacing.item_spacing = egui::vec2(8.0, 7.0);
     style.spacing.button_padding = egui::vec2(10.0, 4.0);
     style.spacing.interact_size.y = 26.0;
     style.spacing.slider_width = 130.0;
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.all_styles_mut(|s| *s = style.clone());
+    style
+}
+
+/// 启动时装两套样式；之后由 `sync_theme` 每帧把配置里的偏好喂给 egui。
+pub fn apply_theme(ctx: &egui::Context) {
+    ctx.set_style_of(egui::Theme::Dark, build_style(true));
+    ctx.set_style_of(egui::Theme::Light, build_style(false));
+    let dark = matches!(ctx.theme(), egui::Theme::Dark);
+    IS_DARK.store(dark, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 每帧调用：把 "auto"/"dark"/"light" 变成 egui 的主题偏好。
+/// `auto` 时 egui 用 winit 报上来的系统主题，系统切换深浅色会实时跟上。
+pub fn sync_theme(ctx: &egui::Context, pref: &str) {
+    let want = match pref {
+        "dark" => egui::ThemePreference::Dark,
+        "light" => egui::ThemePreference::Light,
+        _ => egui::ThemePreference::System,
+    };
+    if ctx.options(|o| o.theme_preference) != want {
+        ctx.options_mut(|o| o.theme_preference = want);
+        // 切主题要立刻重画一帧，否则自绘颜色（pal()）会晚一帧才跟上
+        ctx.request_repaint();
+    }
+    let dark = matches!(ctx.theme(), egui::Theme::Dark);
+    IS_DARK.store(dark, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// 鼠标绝对模式最小发送间隔（约 125Hz）。
@@ -302,7 +389,7 @@ impl App {
 
     pub fn connect(&mut self) {
         let Some(service) = &self.service else {
-            self.toast("USB 服务未启动", BAD);
+            self.toast("USB 服务未启动", pal().bad);
             return;
         };
         if self.connected() {
@@ -310,7 +397,7 @@ impl App {
         }
         service.set_connect(true);
         self.shared.clear_error();
-        self.toast("正在连接…", ACCENT);
+        self.toast("正在连接…", pal().accent);
         self.next_reconnect = None;
     }
 
@@ -345,7 +432,7 @@ impl App {
             service.set_connect(false);
             self.shared.log("已发送 MCU 复位命令");
         }
-        self.toast("MCU 正在重启，稍候会自动重连", WARN);
+        self.toast("MCU 正在重启，稍候会自动重连", pal().warn);
         self.next_reconnect = Some(Instant::now() + Duration::from_millis(2500));
     }
 
@@ -377,11 +464,11 @@ impl App {
 
     pub fn take_shot(&mut self) {
         let Some(link) = &self.video else {
-            self.toast("还没有画面，先开播再截", WARN);
+            self.toast("还没有画面，先开播再截", pal().warn);
             return;
         };
         let Some(frame) = link.shared().take() else {
-            self.toast("还没收到帧，稍等一下", WARN);
+            self.toast("还没收到帧，稍等一下", pal().warn);
             return;
         };
         let dir = self.config.shot_dir.clone();
@@ -400,11 +487,11 @@ impl App {
                     s.height,
                     s.bytes as f64 / 1024.0
                 ));
-                self.toast(format!("已截图 {name}"), ACCENT);
+                self.toast(format!("已截图 {name}"), pal().accent);
             }
             Err(e) => {
                 self.shared.log(format!("截图失败：{e:#}"));
-                self.toast(format!("截图失败：{e}"), BAD);
+                self.toast(format!("截图失败：{e}"), pal().bad);
             }
         }
     }
@@ -426,11 +513,11 @@ impl App {
                 }
                 self.save_config();
                 self.shared.log(format!("目录已改为 {}", dir.display()));
-                self.toast("目录已更新", ACCENT);
+                self.toast("目录已更新", pal().accent);
             }
             Err(e) => {
                 self.shared.log(format!("目录不可用：{e}"));
-                self.toast("这个目录不可写，已保留原目录", BAD);
+                self.toast("这个目录不可写，已保留原目录", pal().bad);
             }
         }
     }
@@ -470,7 +557,7 @@ impl App {
             }
             Err(e) => {
                 self.shared.log(format!("音频未启动：{e:#}"));
-                self.toast("没有取到被控机声音，见日志", WARN);
+                self.toast("没有取到被控机声音，见日志", pal().warn);
                 self.next_audio_try = Some(Instant::now() + Duration::from_secs(5));
             }
         }
@@ -523,17 +610,17 @@ impl App {
     /// 这样关掉窗口录像不断，网页/手机发起的录制也落在同一处。
     pub fn start_recording(&mut self) {
         let Some(service) = &self.service else {
-            self.toast("还没连上核心服务", WARN);
+            self.toast("还没连上核心服务", pal().warn);
             return;
         };
         if !service.is_bus() {
-            self.toast("录制需要核心服务（当前是单机模式）", WARN);
+            self.toast("录制需要核心服务（当前是单机模式）", pal().warn);
             return;
         }
         if service.record("start") {
-            self.toast("开始录制", BAD);
+            self.toast("开始录制", pal().bad);
         } else {
-            self.toast("录制命令没发出去，检查核心服务", BAD);
+            self.toast("录制命令没发出去，检查核心服务", pal().bad);
         }
     }
 
@@ -549,10 +636,10 @@ impl App {
         let Some(info) = self.record_info() else { return };
         if self.last_rec_state == "recording" && info.state != "recording" {
             match (&info.error, info.path.is_empty()) {
-                (Some(e), _) => self.toast(format!("录制失败：{e}"), BAD),
+                (Some(e), _) => self.toast(format!("录制失败：{e}"), pal().bad),
                 (None, false) => self.toast(
                     format!("已保存 {}", short(&info.path, 40)),
-                    ACCENT,
+                    pal().accent,
                 ),
                 _ => {}
             }
@@ -560,7 +647,7 @@ impl App {
         if let Some(e) = &info.error {
             if info.state == "idle" && self.last_rec_state != "idle" && !e.is_empty() {
                 // 启动阶段失败（没画面/磁盘不足）也要说一声
-                self.toast(format!("录制未开始：{e}"), BAD);
+                self.toast(format!("录制未开始：{e}"), pal().bad);
             }
         }
         self.last_rec_state = info.state;
@@ -601,17 +688,17 @@ impl App {
                 if svc.set_video_res(&res_str) {
                     self.toast(
                         format!("采集分辨率 → {res_str}（核心服务正在重开采集）"),
-                        ACCENT,
+                        pal().accent,
                     );
                     return;
                 }
             }
-            self.toast("换分辨率命令没发出去，检查核心服务", WARN);
+            self.toast("换分辨率命令没发出去，检查核心服务", pal().warn);
             return;
         }
         // 单机模式：自己重开采集
         self.start_video();
-        self.toast(format!("采集分辨率 → {res_str}"), ACCENT);
+        self.toast(format!("采集分辨率 → {res_str}"), pal().accent);
     }
 
     /// 后台探测每个本机地址能不能真的访问到网页服务。
@@ -727,7 +814,7 @@ impl App {
         if self.was_connected && !now_connected {
             self.release_all_input();
             self.next_reconnect = Some(Instant::now() + RECONNECT_INTERVAL);
-            self.toast("设备已断开", BAD);
+            self.toast("设备已断开", pal().bad);
         }
         self.was_connected = now_connected;
         if !self.connected() && self.auto_connect && !self.devices.is_empty() {
@@ -1054,7 +1141,7 @@ impl App {
         } else {
             "全屏 · ⌘/Ctrl+Shift+F 退出 · 鼠标贴屏幕顶部唤出顶栏 · ⌘/Ctrl+Shift+T 常显"
         };
-        self.toast(msg, DIM);
+        self.toast(msg, pal().dim);
     }
 
     pub fn toggle_fullscreen(&mut self, window: &Window) {
@@ -1124,7 +1211,7 @@ impl App {
     /// 和 `paste()` 的区别：这里给「密码」用——密码不该进剪贴板。
     pub fn type_text_hid(&mut self, text: String, enter: bool) {
         if !self.connected() {
-            self.toast("还没连上被控机", WARN);
+            self.toast("还没连上被控机", pal().warn);
             return;
         }
         if self.pasting.swap(true, Ordering::Relaxed) {
@@ -1140,7 +1227,7 @@ impl App {
             self.pasting.store(false, Ordering::Relaxed);
             self.toast(
                 format!("已走 Unicode 直输（{} 字，不需要被控机输入法）", text.chars().count()),
-                ACCENT,
+                pal().accent,
             );
             return;
         }
@@ -1200,21 +1287,21 @@ impl App {
 
     pub fn send_lock(&mut self) {
         if !self.connected() {
-            self.toast("还没连上被控机", WARN);
+            self.toast("还没连上被控机", pal().warn);
             return;
         }
         self.lock_remote_silent();
-        self.toast("已发送 Win+L（锁定被控机）", ACCENT);
+        self.toast("已发送 Win+L（锁定被控机）", pal().accent);
     }
 
     pub fn send_host_password(&mut self) {
         if self.config.host_password.is_empty() {
-            self.toast("先在设置里填被控机密码", WARN);
+            self.toast("先在设置里填被控机密码", pal().warn);
             return;
         }
         let pwd = self.config.host_password.clone();
         self.type_text_hid(pwd, true);
-        self.toast("正在逐字输入被控机密码", ACCENT);
+        self.toast("正在逐字输入被控机密码", pal().accent);
     }
 
     /// 破坏性动作先挂起，等界面上的确认框。
@@ -1230,12 +1317,12 @@ impl App {
             Confirm::Restart => {
                 // Win+X（快速链接）→ U（关机或注销）→ R（重启）
                 self.start_seq(vec![(MOD_LGUI, 0x1B), (0, 0x18), (0, 0x15)]);
-                self.toast("已发送 Win+X → U → R（重启）", ACCENT);
+                self.toast("已发送 Win+X → U → R（重启）", pal().accent);
             }
             Confirm::Shutdown => {
                 // Win+X → U → U（关机）
                 self.start_seq(vec![(MOD_LGUI, 0x1B), (0, 0x18), (0, 0x18)]);
-                self.toast("已发送 Win+X → U → U（关机）", ACCENT);
+                self.toast("已发送 Win+X → U → U（关机）", pal().accent);
             }
         }
     }
@@ -1243,7 +1330,7 @@ impl App {
     /// 按计划逐步发键：每步之间留 650ms，等被控机的开始菜单弹出来。
     fn start_seq(&mut self, plan: Vec<(u8, u8)>) {
         if !self.connected() {
-            self.toast("还没连上被控机", WARN);
+            self.toast("还没连上被控机", pal().warn);
             return;
         }
         self.seq_plan = plan;
@@ -1273,12 +1360,12 @@ impl App {
     pub fn refresh_video(&mut self) {
         if self.video.is_none() {
             self.start_video();
-            self.toast("正在启动采集", ACCENT);
+            self.toast("正在启动采集", pal().accent);
             return;
         }
         let res = self.config.cam_res.clone();
         self.apply_cam_res(res);
-        self.toast("正在重开采集卡…", WARN);
+        self.toast("正在重开采集卡…", pal().warn);
     }
 
     /// 当前画质档位：clear / standard / smooth / custom。
@@ -1300,7 +1387,7 @@ impl App {
             _ => return,
         };
         self.apply_cam_res(res);
-        self.toast(format!("画质 → {name}"), ACCENT);
+        self.toast(format!("画质 → {name}"), pal().accent);
     }
 
     fn toggle_modifier(&mut self, bit: u8) {
@@ -1346,21 +1433,21 @@ impl App {
                     .and_then(|v| v["text"].as_str().map(|s| s.to_string()))
                     .unwrap_or_default();
                 if text.is_empty() {
-                    self.toast("中转槽是空的：被控机还没上传", WARN);
+                    self.toast("中转槽是空的：被控机还没上传", pal().warn);
                     return;
                 }
                 let n = text.chars().count();
                 if Self::system_clipboard_write(&text) {
                     self.clipboard = text;
-                    self.toast(format!("已取回被控机剪贴板（{n} 字），已写进系统剪贴板"), ACCENT);
+                    self.toast(format!("已取回被控机剪贴板（{n} 字），已写进系统剪贴板"), pal().accent);
                 } else {
                     self.clipboard = text;
-                    self.toast("已取回内容到输入框，但写系统剪贴板失败", WARN);
+                    self.toast("已取回内容到输入框，但写系统剪贴板失败", pal().warn);
                 }
             }
             Err(e) => self.toast(
                 format!("取回失败：{e}（浏览器访问没开？看侧栏「远程访问」）"),
-                BAD,
+                pal().bad,
             ),
         }
     }
@@ -1368,11 +1455,11 @@ impl App {
     /// 把本机剪贴板放进中转槽（被控机在 /clip 页面点「取回主控剪贴板」）。
     fn push_clip_to_bridge(&mut self) {
         let Some(text) = Self::system_clipboard_read() else {
-            self.toast("读不到系统剪贴板", BAD);
+            self.toast("读不到系统剪贴板", pal().bad);
             return;
         };
         if text.is_empty() {
-            self.toast("系统剪贴板是空的", WARN);
+            self.toast("系统剪贴板是空的", pal().warn);
             return;
         }
         let url = self.clip_bridge_url();
@@ -1381,9 +1468,9 @@ impl App {
         match crate::netinfo::http_request("POST", &url, &token, Some(&text)) {
             Ok(_) => {
                 self.clipboard = text;
-                self.toast(format!("已放进中转槽（{n} 字），被控机可在 /clip 取走"), ACCENT);
+                self.toast(format!("已放进中转槽（{n} 字），被控机可在 /clip 取走"), pal().accent);
             }
-            Err(e) => self.toast(format!("放进中转失败：{e}"), BAD),
+            Err(e) => self.toast(format!("放进中转失败：{e}"), pal().bad),
         }
     }
 
@@ -1401,7 +1488,7 @@ impl App {
             }
             self.toast(
                 format!("已走 Unicode 直输（{} 字，不需要被控机输入法）", clip_text.chars().count()),
-                ACCENT,
+                pal().accent,
             );
             return;
         }
@@ -1449,6 +1536,8 @@ impl App {
     // ================= 界面 =================
 
     pub fn paint(&mut self, ui: &mut egui::Ui, window: &Window) {
+        // 主题：auto 时跟着系统深浅色走，改配置也立刻生效
+        sync_theme(ui.ctx(), &self.config.theme);
         self.text_focus = false;
         // 记下指针位置：滚轮要先判断"指针在画面里还是在侧栏上"
         self.pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
@@ -1492,7 +1581,7 @@ impl App {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ui.ctx(), |ui| {
-                    ui.label(RichText::new(body).color(TEXT));
+                    ui.label(RichText::new(body).color(pal().text));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let go = egui::Button::new(RichText::new("确认").strong().color(Color32::WHITE))
@@ -1519,7 +1608,7 @@ impl App {
             painter.rect_stroke(
                 rect,
                 0.0,
-                egui::Stroke::new(3.0, BAD),
+                egui::Stroke::new(3.0, pal().bad),
                 egui::StrokeKind::Inside,
             );
             ctx.request_repaint();
@@ -1531,11 +1620,11 @@ impl App {
 
     /// 状态胶囊：亮色描边小圆角块。
     fn status_badge(ui: &mut egui::Ui, text: &str, on: bool) {
-        let color = if on { ACCENT } else { Color32::from_rgb(0x6a, 0x72, 0x7c) };
+        let color = if on { pal().accent } else { pal().dim };
         let bg = if on {
-            ACCENT.gamma_multiply(0.15)
+            pal().accent.gamma_multiply(0.15)
         } else {
-            Color32::from_rgb(0x22, 0x26, 0x2d)
+            pal().card
         };
         egui::Frame::NONE
             .fill(bg)
@@ -1557,12 +1646,12 @@ impl App {
         decimals: usize,
     ) -> bool {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(label).size(11.0).color(DIM));
+            ui.label(RichText::new(label).size(11.0).color(pal().dim));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{:.*}{}", decimals, value, unit))
                         .size(11.0)
-                        .color(TEXT)
+                        .color(pal().text)
                         .monospace(),
                 );
             });
@@ -1578,13 +1667,13 @@ impl App {
         ui.horizontal(|ui| {
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(3.0, 12.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 1.5, ACCENT);
+            ui.painter().rect_filled(rect, 1.5, pal().accent);
             ui.add_space(1.0);
             ui.label(
                 RichText::new(title)
                     .size(12.0)
                     .strong()
-                    .color(Color32::from_rgb(0xc8, 0xd0, 0xd9)),
+                    .color(pal().text),
             );
             let rest = ui.available_width();
             if rest > 12.0 {
@@ -1593,7 +1682,7 @@ impl App {
                 ui.painter().hline(
                     x0..=(x0 + rest),
                     y,
-                    egui::Stroke::new(1.0, LINE),
+                    egui::Stroke::new(1.0, pal().line),
                 );
             }
         });
@@ -1655,7 +1744,7 @@ impl App {
         } else {
             "全屏：顶栏自动隐藏（鼠标移到顶部边缘唤出）"
         };
-        self.toast(msg, ACCENT);
+        self.toast(msg, pal().accent);
     }
 
     // ================= RustDesk 风顶栏（ui_mode = "toolbar"） =================
@@ -1667,7 +1756,7 @@ impl App {
     fn rs_bar(&mut self, ui: &mut egui::Ui, window: &Window, floating: bool) {
         let connected = self.connected() && self.shared.is_connected();
         let mut frame = egui::Frame::NONE
-            .fill(PANEL)
+            .fill(pal().panel)
             .inner_margin(egui::Margin::symmetric(10, 6));
         if floating {
             frame = frame
@@ -1693,7 +1782,7 @@ impl App {
         frame.show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                let dot = if connected { ACCENT } else { BAD };
+                let dot = if connected { pal().accent } else { pal().bad };
                 ui.label(RichText::new("●").color(dot).size(11.0))
                     .on_hover_text(if connected { "已连接被控机" } else { "未连接" });
                 if connected {
@@ -1740,7 +1829,7 @@ impl App {
                             .color(if self.is_recording() {
                                 Color32::WHITE
                             } else {
-                                BAD
+                                pal().bad
                             })
                             .strong(),
                     );
@@ -1792,7 +1881,7 @@ impl App {
 
     fn menu_display(&mut self, ui: &mut egui::Ui, window: &Window) {
         let mut dirty = false;
-        ui.label(RichText::new("缩放").size(11.0).color(DIM));
+        ui.label(RichText::new("缩放").size(11.0).color(pal().dim));
         for (k, name) in [("fit", "适应窗口"), ("one", "1:1 像素"), ("custom", "自定义")] {
             if ui.selectable_label(self.config.zoom == k, name).clicked() {
                 self.config.zoom = k.into();
@@ -1808,7 +1897,7 @@ impl App {
             }
         }
         ui.separator();
-        ui.label(RichText::new("画质（改采集分辨率）").size(11.0).color(DIM));
+        ui.label(RichText::new("画质（改采集分辨率）").size(11.0).color(pal().dim));
         for (k, name) in [
             ("clear", "清晰 · 自动最高"),
             ("standard", "标准 · 1080p"),
@@ -1954,12 +2043,12 @@ impl App {
         ui.label(
             RichText::new(format!("本机剪贴板 {} 字", self.clipboard.chars().count()))
                 .size(11.0)
-                .color(DIM),
+                .color(pal().dim),
         );
         ui.label(
             RichText::new("中文/emoji 直发需要被控机装 kou-agent")
                 .size(11.0)
-                .color(DIM),
+                .color(pal().dim),
         );
     }
 
@@ -1994,15 +2083,15 @@ impl App {
                         if st.caps_lock() { "开" } else { "关" },
                     ))
                     .size(11.0)
-                    .color(DIM),
+                    .color(pal().dim),
                 );
             }
             None => {
-                ui.label(RichText::new("状态未知").size(11.0).color(DIM));
+                ui.label(RichText::new("状态未知").size(11.0).color(pal().dim));
             }
         }
         ui.separator();
-        let danger = egui::Button::new(RichText::new("重置 MCU").color(BAD));
+        let danger = egui::Button::new(RichText::new("重置 MCU").color(pal().bad));
         if ui.add_enabled(connected, danger).clicked() {
             self.reset_mcu();
         }
@@ -2063,10 +2152,10 @@ impl App {
         ui.separator();
         if let Some(a) = ag.as_ref() {
             if a.chat.last().is_some() {
-                ui.label(RichText::new("最近对话").size(10.0).color(DIM));
+                ui.label(RichText::new("最近对话").size(10.0).color(pal().dim));
                 for c in a.chat.iter().rev().take(3) {
                     let who = if c.from_target { "被控机" } else { "我" };
-                    ui.label(RichText::new(format!("{who}：{}", c.text)).size(10.0).color(TEXT));
+                    ui.label(RichText::new(format!("{who}：{}", c.text)).size(10.0).color(pal().text));
                 }
             }
         }
@@ -2096,13 +2185,13 @@ impl App {
                             if let Some(a) = ag.as_ref() {
                                 for c in a.chat.iter() {
                                     let (who, color) = if c.from_target {
-                                        ("被控机", ACCENT)
+                                        ("被控机", pal().accent)
                                     } else {
-                                        ("我", TEXT)
+                                        ("我", pal().text)
                                     };
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(RichText::new(format!("{who}：")).size(11.0).color(color).strong());
-                                        ui.label(RichText::new(&c.text).size(11.0).color(TEXT));
+                                        ui.label(RichText::new(&c.text).size(11.0).color(pal().text));
                                     });
                                 }
                             }
@@ -2140,7 +2229,7 @@ impl App {
                 .default_size([620.0, 420.0])
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("在被控机上执行命令").size(11.0).color(DIM));
+                        ui.label(RichText::new("在被控机上执行命令").size(11.0).color(pal().dim));
                         if ui.small_button("清空").clicked() {
                             if let Some(service) = &self.service {
                                 service.agent_more(serde_json::json!({"cmd": "agent", "action": "shell_clear"}));
@@ -2160,16 +2249,16 @@ impl App {
                                         "（空）被控机 agent 需要加 --allow-shell 启动才允许执行命令",
                                     )
                                     .size(10.5)
-                                    .color(DIM),
+                                    .color(pal().dim),
                                 );
                             }
                             for l in lines.iter() {
                                 let color = if l.starts_with('>') {
-                                    ACCENT
+                                    pal().accent
                                 } else if l.starts_with('！') || l.starts_with("— ") {
-                                    WARN
+                                    pal().warn
                                 } else {
-                                    TEXT
+                                    pal().text
                                 };
                                 ui.label(
                                     RichText::new(l).size(11.0).color(color).monospace(),
@@ -2210,7 +2299,7 @@ impl App {
                 .default_pos([60.0, 480.0])
                 .default_size([560.0, 300.0])
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("主控 → 被控机").size(11.0).color(TEXT).strong());
+                    ui.label(RichText::new("主控 → 被控机").size(11.0).color(pal().text).strong());
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.file_local)
@@ -2232,7 +2321,7 @@ impl App {
                         if ui.add_enabled(ready, egui::Button::new("发送")).clicked() {
                             let path = self.file_local.trim().to_string();
                             if path.is_empty() {
-                                self.toast("先选一个本机文件", WARN);
+                                self.toast("先选一个本机文件", pal().warn);
                             } else {
                                 match std::fs::read(&path) {
                                     Ok(bytes) => {
@@ -2253,15 +2342,15 @@ impl App {
                                                 "name": name, "data": b64
                                             }));
                                         }
-                                        self.toast(format!("正在发送 {}（{} KB）", name, bytes.len() / 1024), ACCENT);
+                                        self.toast(format!("正在发送 {}（{} KB）", name, bytes.len() / 1024), pal().accent);
                                     }
-                                    Err(e) => self.toast(format!("读不到文件：{e}"), WARN),
+                                    Err(e) => self.toast(format!("读不到文件：{e}"), pal().warn),
                                 }
                             }
                         }
                     });
                     ui.separator();
-                    ui.label(RichText::new("被控机 → 主控").size(11.0).color(TEXT).strong());
+                    ui.label(RichText::new("被控机 → 主控").size(11.0).color(pal().text).strong());
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.file_remote)
@@ -2271,12 +2360,12 @@ impl App {
                         if ui.add_enabled(ready, egui::Button::new("取回")).clicked() {
                             let name = self.file_remote.trim().to_string();
                             if name.is_empty() {
-                                self.toast("先填被控机上的文件路径", WARN);
+                                self.toast("先填被控机上的文件路径", pal().warn);
                             } else {
                                 if let Some(service) = &self.service {
                                     service.agent_more(serde_json::json!({"cmd": "agent", "action": "file_get", "name": name}));
                                 }
-                                self.toast("已请求取回，收齐后点「保存到下载」", ACCENT);
+                                self.toast("已请求取回，收齐后点「保存到下载」", pal().accent);
                             }
                         }
                     });
@@ -2285,7 +2374,7 @@ impl App {
                             ui.label(
                                 RichText::new(format!("已收齐：{name}（{} KB）", bytes / 1024))
                                     .size(10.5)
-                                    .color(ACCENT),
+                                    .color(pal().accent),
                             );
                             if ui.small_button("保存到下载").clicked() {
                                 let dir = std::env::var("HOME")
@@ -2297,7 +2386,7 @@ impl App {
                                         "cmd": "agent", "action": "file_take", "dir": dir
                                     }));
                                 }
-                                self.toast("已保存到 ~/Downloads", ACCENT);
+                                self.toast("已保存到 ~/Downloads", pal().accent);
                             }
                         });
                     }
@@ -2305,7 +2394,7 @@ impl App {
                     ui.label(
                         RichText::new("被控机 agent 需要加 --allow-fs 启动才允许收发文件")
                             .size(10.0)
-                            .color(DIM),
+                            .color(pal().dim),
                     );
                 });
             self.show_files = open;
@@ -2326,14 +2415,14 @@ impl App {
         if resp.changed() {
             self.save_config();
         }
-        ui.label(RichText::new("存在本地配置里").size(11.0).color(DIM));
+        ui.label(RichText::new("存在本地配置里").size(11.0).color(pal().dim));
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, window: &Window, floating: bool) {
         let st = self.shared.status();
         let mut frame = egui::Frame::NONE
-            .fill(PANEL)
-            .stroke(egui::Stroke::new(0.0, LINE))
+            .fill(pal().panel)
+            .stroke(egui::Stroke::new(0.0, pal().line))
             .inner_margin(egui::Margin::symmetric(12, 8));
         if floating {
             // 浮层：铺满宽度、从屏幕最顶端开始，上边不留圆角，
@@ -2364,9 +2453,9 @@ impl App {
                 ui.horizontal(|ui| {
                     let connected = self.connected() && self.shared.is_connected();
                     let (dot, text) = if connected {
-                        (ACCENT, "已连接")
+                        (pal().accent, "已连接")
                     } else {
-                        (BAD, "未连接")
+                        (pal().bad, "未连接")
                     };
                     egui::Frame::NONE
                         .fill(dot.gamma_multiply(0.16))
@@ -2413,24 +2502,24 @@ impl App {
                                 if st.scroll_lock() { "开" } else { "关" },
                             );
                             Self::status_badge(ui, "就绪", st.ready());
-                            ui.label(RichText::new("ⓘ").size(11.0).color(DIM))
+                            ui.label(RichText::new("ⓘ").size(11.0).color(pal().dim))
                                 .on_hover_text(format!("固件上报的原始状态位（个别固件不准）\n{raw}"));
                             let sent = self.shared.packets_sent();
                             if sent > 0 {
                                 ui.label(
                                     RichText::new(format!("已发 {sent} 包"))
                                         .size(12.0)
-                                        .color(DIM),
+                                        .color(pal().dim),
                                 );
                             }
                         }
                         None => {
-                            ui.label(RichText::new("状态未知").size(12.0).color(DIM));
+                            ui.label(RichText::new("状态未知").size(12.0).color(pal().dim));
                         }
                     }
 
                     ui.separator();
-                    ui.label(RichText::new("视频").size(12.0).color(DIM));
+                    ui.label(RichText::new("视频").size(12.0).color(pal().dim));
                     let cam_text = self
                         .cameras
                         .get(self.cam_sel)
@@ -2466,7 +2555,7 @@ impl App {
                         let side_btn = if self.config.show_side {
                             side_btn
                         } else {
-                            side_btn.fill(ACCENT.gamma_multiply(0.18))
+                            side_btn.fill(pal().accent.gamma_multiply(0.18))
                         };
                         if ui.add(side_btn).on_hover_text(side_hint).clicked() {
                             self.toggle_side_panel();
@@ -2487,7 +2576,7 @@ impl App {
                             };
                             let pin_btn = egui::Button::new(RichText::new(pin_label).size(11.5));
                             let pin_btn = if self.config.fs_pin_bar {
-                                pin_btn.fill(ACCENT.gamma_multiply(0.18))
+                                pin_btn.fill(pal().accent.gamma_multiply(0.18))
                             } else {
                                 pin_btn
                             };
@@ -2506,7 +2595,7 @@ impl App {
                         };
                         let rec_btn = egui::Button::new(
                             RichText::new(rec_label)
-                                .color(if self.is_recording() { Color32::WHITE } else { BAD })
+                                .color(if self.is_recording() { Color32::WHITE } else { pal().bad })
                                 .strong(),
                         )
                         .fill(if self.is_recording() {
@@ -2539,14 +2628,14 @@ impl App {
             .exact_size(26.0)
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(0x14, 0x16, 0x1b))
+                    .fill(pal().bg)
                     .inner_margin(egui::Margin::symmetric(12, 3)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     let connected = self.connected() && self.shared.is_connected();
-                    let (c, t) = if connected { (ACCENT, "链路正常") } else { (BAD, "未连接") };
+                    let (c, t) = if connected { (pal().accent, "链路正常") } else { (pal().bad, "未连接") };
                     ui.label(RichText::new("●").size(9.0).color(c));
                     ui.label(RichText::new(t).size(11.0).color(c));
 
@@ -2572,28 +2661,28 @@ impl App {
                         ui.label(
                             RichText::new(format!("{w}×{h} · {fps} fps · 收 {frames} 帧"))
                                 .size(11.0)
-                                .color(DIM),
+                                .color(pal().dim),
                         );
                     } else {
-                        ui.label(RichText::new("画面未开播").size(11.0).color(DIM));
+                        ui.label(RichText::new("画面未开播").size(11.0).color(pal().dim));
                     }
                     if self.is_recording() {
                         ui.label(
                             RichText::new(format!("● REC {}", self.record_elapsed_text()))
                                 .size(11.0)
-                                .color(BAD)
+                                .color(pal().bad)
                                 .strong(),
                         );
                     }
                     let sent = self.shared.packets_sent();
                     if sent > 0 {
                         ui.label(
-                            RichText::new(format!("已发 {sent} 包")).size(11.0).color(DIM),
+                            RichText::new(format!("已发 {sent} 包")).size(11.0).color(pal().dim),
                         );
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("v0.1.0").size(10.0).color(DIM));
+                        ui.label(RichText::new("v0.1.0").size(10.0).color(pal().dim));
                         let label = if self.show_log { "隐藏日志" } else { "调试日志" };
                         if ui
                             .add(egui::Button::new(RichText::new(label).size(11.0)).frame(false))
@@ -2612,7 +2701,7 @@ impl App {
             .exact_size(150.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("调试日志").size(12.0).color(DIM));
+                    ui.label(RichText::new("调试日志").size(12.0).color(pal().dim));
                     if ui.small_button("清空").clicked() {
                         if let Ok(mut log) = self.shared.log.lock() {
                             log.clear();
@@ -2628,7 +2717,7 @@ impl App {
                                 RichText::new(line)
                                     .size(11.0)
                                     .monospace()
-                                    .color(Color32::from_rgb(0x9a, 0xa3, 0xad)),
+                                    .color(pal().dim),
                             );
                         }
                     });
@@ -2641,7 +2730,7 @@ impl App {
             .default_size(288.0)
             .frame(
                 egui::Frame::NONE
-                    .fill(PANEL)
+                    .fill(pal().panel)
                     .inner_margin(egui::Margin::symmetric(12, 2)),
             )
             .show(ui, |ui| {
@@ -2658,7 +2747,7 @@ impl App {
                         self.config.show_side = false;
                         self.save_config();
                     }
-                    ui.label(RichText::new("设置").size(12.0).color(TEXT).strong());
+                    ui.label(RichText::new("设置").size(12.0).color(pal().text).strong());
                 });
                 ui.separator();
                 egui::ScrollArea::vertical()
@@ -2671,6 +2760,27 @@ impl App {
 
     fn side_contents(&mut self, ui: &mut egui::Ui, window: &Window) {
         let connected = self.connected() && self.shared.is_connected();
+
+        Self::section(ui, "外观");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("主题").size(11.0).color(pal().dim));
+            for (key, label) in [("auto", "跟随系统"), ("dark", "深色"), ("light", "浅色")] {
+                let on = self.config.theme == key;
+                if ui.selectable_label(on, label).clicked() && !on {
+                    self.config.theme = key.to_string();
+                    self.save_config();
+                }
+            }
+        });
+        ui.label(
+            RichText::new(if self.config.theme == "auto" {
+                "当前跟着 macOS 外观走，系统切浅色/深色会实时跟上。"
+            } else {
+                "已锁定，不受系统外观影响。"
+            })
+            .size(10.5)
+            .color(pal().dim),
+        );
 
         Self::section(ui, "启动与画面");
         ui.checkbox(&mut self.show_log, "显示调试日志");
@@ -2686,7 +2796,7 @@ impl App {
         // 采集分辨率：采集卡最高 1920x1080（没有 4K）。被控机分辨率低时选 720p
         // 能省一半带宽与解码开销；改完由持卡的一方重开采集。
         ui.horizontal(|ui| {
-            ui.label(RichText::new("采集分辨率").size(11.0).color(DIM));
+            ui.label(RichText::new("采集分辨率").size(11.0).color(pal().dim));
             let cur = self.config.cam_res.clone();
             let text = cur.clone().unwrap_or_else(|| "自动（最高档）".into());
             let mut pick: Option<Option<String>> = None;
@@ -2718,7 +2828,7 @@ impl App {
         ui.label(
             RichText::new("实际生效格式见下方统计；采集卡上限 1080p，选高于被控机分辨率没有收益")
                 .size(10.0)
-                .color(DIM),
+                .color(pal().dim),
         );
         if ui
             .checkbox(&mut self.config.fs_pin_bar, "全屏时常显顶栏")
@@ -2743,9 +2853,9 @@ impl App {
                 )
             })
             .unwrap_or_else(|| "视频未启动".into());
-        ui.label(RichText::new(stats).size(11.0).color(DIM));
+        ui.label(RichText::new(stats).size(11.0).color(pal().dim));
         if let Some(err) = self.video.as_ref().and_then(|v| v.shared().error()) {
-            ui.label(RichText::new(short(&err, 120)).size(11.0).color(BAD));
+            ui.label(RichText::new(short(&err, 120)).size(11.0).color(pal().bad));
         }
 
         Self::section(ui, "截图与录制");
@@ -2756,7 +2866,7 @@ impl App {
             {
                 self.take_shot();
             }
-            ui.label(RichText::new("Cmd+Shift+S").size(11.0).color(DIM));
+            ui.label(RichText::new("Cmd+Shift+S").size(11.0).color(pal().dim));
         });
         ui.horizontal(|ui| {
             let text = if self.is_recording() {
@@ -2770,7 +2880,7 @@ impl App {
             {
                 self.toggle_recording();
             }
-            ui.label(RichText::new("Cmd+Shift+R").size(11.0).color(DIM));
+            ui.label(RichText::new("Cmd+Shift+R").size(11.0).color(pal().dim));
         });
         if self.is_recording() {
             let info = self.record_info();
@@ -2779,7 +2889,7 @@ impl App {
             ui.label(
                 RichText::new(format!("● REC  {frames} 帧  丢 {dropped}"))
                     .size(11.0)
-                    .color(BAD),
+                    .color(pal().bad),
             );
             ui.ctx().request_repaint();
         }
@@ -2814,14 +2924,14 @@ impl App {
         ui.label(
             RichText::new("录制中改参数，下次录制生效")
                 .size(10.0)
-                .color(DIM),
+                .color(pal().dim),
         );
         for (label, dir, which) in [
             ("截图目录", self.config.shot_dir.clone(), WhichDir::Shot),
             ("录像目录", self.config.record_dir.clone(), WhichDir::Record),
         ] {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(label).size(11.0).color(DIM));
+                ui.label(RichText::new(label).size(11.0).color(pal().dim));
                 ui.label(
                     RichText::new(short(&dir.display().to_string(), 26))
                         .size(11.0)
@@ -2841,7 +2951,7 @@ impl App {
         }
         match (self.audio.is_some(), self.audio_level()) {
             (false, _) => {
-                ui.label(RichText::new("音频未启动").size(11.0).color(DIM));
+                ui.label(RichText::new("音频未启动").size(11.0).color(pal().dim));
             }
             (true, Some(level)) => {
                 let db = if level <= 0.0001 {
@@ -2916,11 +3026,11 @@ impl App {
             if let Some(a) = ag.as_ref() {
                 for l in a.ime.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
                     let color = if l.starts_with("结论") {
-                        ACCENT
+                        pal().accent
                     } else if l.starts_with("修复") {
-                        WARN
+                        pal().warn
                     } else {
-                        DIM
+                        pal().dim
                     };
                     ui.label(RichText::new(l).size(10.0).color(color));
                 }
@@ -2931,12 +3041,12 @@ impl App {
                         continue;
                     }
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(format!("{k} ")).size(10.0).color(DIM));
-                        ui.label(RichText::new(v).size(10.5).color(TEXT));
+                        ui.label(RichText::new(format!("{k} ")).size(10.0).color(pal().dim));
+                        ui.label(RichText::new(v).size(10.5).color(pal().text));
                     });
                 }
             } else if ready {
-                ui.label(RichText::new("点「读取信息」问一下被控机").size(10.0).color(DIM));
+                ui.label(RichText::new("点「读取信息」问一下被控机").size(10.0).color(pal().dim));
             }
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(ready, egui::Button::new("聊天…").small()).clicked() {
@@ -2958,14 +3068,14 @@ impl App {
             let ag = self.shared.agent_info();
             let peers = ag.as_ref().map(|a| a.peers.len()).unwrap_or(0);
             let (dot, color) = if peers > 0 {
-                ("● 已连接", ACCENT)
+                ("● 已连接", pal().accent)
             } else if ag.as_ref().map(|a| a.on).unwrap_or(false) {
                 ("○ 等待被控机接入", Color32::from_rgb(0xE0, 0xA0, 0x40))
             } else {
                 ("○ 未启动", Color32::from_rgb(0xE0, 0x60, 0x60))
             };
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("被控机直通").size(11.0).color(TEXT));
+                ui.label(RichText::new("被控机直通").size(11.0).color(pal().text));
                 ui.label(RichText::new(dot).size(11.0).color(color));
                 if peers > 0 {
                     let names: Vec<String> = ag
@@ -2977,7 +3087,7 @@ impl App {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    ui.label(RichText::new(names.join("、")).size(10.5).color(DIM));
+                    ui.label(RichText::new(names.join("、")).size(10.5).color(pal().dim));
                 }
             });
             if let Some(err) = ag.as_ref().and_then(|a| a.error.clone()) {
@@ -3007,9 +3117,9 @@ impl App {
                                 service.agent_cmd("push", Some(&t), None);
                             }
                             self.clipboard = t;
-                            self.toast(format!("已直发被控机（{n} 字）"), ACCENT);
+                            self.toast(format!("已直发被控机（{n} 字）"), pal().accent);
                         }
-                        _ => self.toast("系统剪贴板是空的", WARN),
+                        _ => self.toast("系统剪贴板是空的", pal().warn),
                     }
                 }
                 if ui
@@ -3020,30 +3130,30 @@ impl App {
                     if let Some(service) = &self.service {
                         service.agent_cmd("pull", None, None);
                     }
-                    self.toast("已请求取回（看下方中转内容）", ACCENT);
+                    self.toast("已请求取回（看下方中转内容）", pal().accent);
                 }
             });
             if peers == 0 {
                 let host = crate::web::local_ip().unwrap_or_else(|| "127.0.0.1".into());
                 let cmd = crate::agent::client_command(&host, crate::agent::AGENT_PORT, &self.config.web_token);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("在被控机运行：").size(10.0).color(DIM));
+                    ui.label(RichText::new("在被控机运行：").size(10.0).color(pal().dim));
                 });
                 ui.horizontal_wrapped(|ui| {
                     if ui.small_button("复制 agent 命令").clicked() {
                         ui.ctx().copy_text(cmd.clone());
-                        self.toast("agent 命令已复制", ACCENT);
+                        self.toast("agent 命令已复制", pal().accent);
                     }
-                    ui.label(RichText::new(format!("端口 {}", crate::agent::AGENT_PORT)).size(10.0).color(DIM));
+                    ui.label(RichText::new(format!("端口 {}", crate::agent::AGENT_PORT)).size(10.0).color(pal().dim));
                 });
             }
             ui.add_space(4.0);
-            ui.label(RichText::new("备用方式（没装 agent 时）").size(10.0).color(DIM));
+            ui.label(RichText::new("备用方式（没装 agent 时）").size(10.0).color(pal().dim));
         }
         ui.label(
             RichText::new("在被控机上逐字输入（仅 ASCII；中文请用被控机自带输入法）")
                 .size(11.0)
-                .color(DIM),
+                .color(pal().dim),
         );
         let edit = ui.add(
             egui::TextEdit::multiline(&mut self.clipboard)
@@ -3087,9 +3197,9 @@ impl App {
                     Some(t) if !t.is_empty() => {
                         let n = t.chars().count();
                         self.clipboard = t;
-                        self.toast(format!("已读入系统剪贴板（{n} 字）"), ACCENT);
+                        self.toast(format!("已读入系统剪贴板（{n} 字）"), pal().accent);
                     }
-                    _ => self.toast("系统剪贴板是空的（或读不到）", WARN),
+                    _ => self.toast("系统剪贴板是空的（或读不到）", pal().warn),
                 }
             }
             if ui
@@ -3105,7 +3215,7 @@ impl App {
                         self.clipboard = t;
                         self.paste();
                     }
-                    _ => self.toast("系统剪贴板是空的（或读不到）", WARN),
+                    _ => self.toast("系统剪贴板是空的（或读不到）", pal().warn),
                 }
             }
         });
@@ -3130,22 +3240,22 @@ impl App {
                 .clicked()
             {
                 ui.ctx().copy_text(self.clip_page_url());
-                self.toast("中转页链接已复制", ACCENT);
+                self.toast("中转页链接已复制", pal().accent);
             }
         });
         ui.label(
             RichText::new("双向说明：主控 → 被控机走 HID 打字（无网也能用，仅 ASCII）；\
              被控机 → 主控需要被控机浏览器打开中转页上传（KVM 卡没有数据回传通道）")
                 .size(10.0)
-                .color(DIM),
+                .color(pal().dim),
         );
 
         Self::section(ui, "软键盘");
-        ui.label(RichText::new("修饰键").size(10.0).color(DIM));
+        ui.label(RichText::new("修饰键").size(10.0).color(pal().dim));
         ui.label(
             RichText::new("Ctrl/Alt/Shift/Cmd 是开关式，点一下按下，再点一下松开")
                 .size(10.5)
-                .color(DIM),
+                .color(pal().dim),
         );
         egui::Grid::new("soft_mods")
             .num_columns(4)
@@ -3170,7 +3280,7 @@ impl App {
             });
 
         ui.add_space(3.0);
-        ui.label(RichText::new("功能键").size(10.0).color(DIM));
+        ui.label(RichText::new("功能键").size(10.0).color(pal().dim));
         egui::Grid::new("soft_fkeys")
             .num_columns(6)
             .spacing([6.0, 4.0])
@@ -3203,7 +3313,7 @@ impl App {
             });
 
         ui.add_space(3.0);
-        ui.label(RichText::new("编辑与导航").size(10.0).color(DIM));
+        ui.label(RichText::new("编辑与导航").size(10.0).color(pal().dim));
         egui::Grid::new("soft_edit")
             .num_columns(4)
             .spacing([6.0, 4.0])
@@ -3271,13 +3381,13 @@ impl App {
             ui.label(
                 RichText::new("指针已锁定：按 Esc 退出相对模式")
                     .size(11.0)
-                    .color(WARN),
+                    .color(pal().warn),
             );
         } else {
             ui.label(
                 RichText::new("绝对模式：光标必须在画面内才发送坐标")
                     .size(11.0)
-                    .color(DIM),
+                    .color(pal().dim),
             );
         }
 
@@ -3351,17 +3461,17 @@ impl App {
                         if sw.enabled { "是" } else { "否" }
                     ))
                     .size(11.0)
-                    .color(DIM),
+                    .color(pal().dim),
                 );
             }
             None => {
-                ui.label(RichText::new("切换状态未知").size(11.0).color(DIM));
+                ui.label(RichText::new("切换状态未知").size(11.0).color(pal().dim));
             }
         }
         // 指示灯（WS2812B）：固件自动模式会按状态色覆盖手写值，只有固件切手动色时才留得住，
         // 所以这里不再单独占一个区块，只留一行工具入口。
         ui.horizontal(|ui| {
-            ui.label(RichText::new("指示灯颜色").size(11.0).color(DIM)).on_hover_text(
+            ui.label(RichText::new("指示灯颜色").size(11.0).color(pal().dim)).on_hover_text(
                 "固件在自动模式下会按连接/切换状态覆盖颜色；手写值只在固件切到手动色时有效",
             );
             ui.color_edit_button_srgb(&mut self.rgb);
@@ -3399,7 +3509,7 @@ impl App {
         }
         if self.config.web_enabled {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("端口").size(11.0).color(DIM));
+                ui.label(RichText::new("端口").size(11.0).color(pal().dim));
                 let mut port = self.config.web_port as i32;
                 let r = ui.add(egui::DragValue::new(&mut port).range(1024..=65535).speed(1.0));
                 if r.has_focus() {
@@ -3423,7 +3533,7 @@ impl App {
                 self.config.web_allow_lan = lan;
                 if lan {
                     self.config.ensure_web_token();
-                    self.toast("已允许局域网访问：请确认 token 没外泄", WARN);
+                    self.toast("已允许局域网访问：请确认 token 没外泄", pal().warn);
                 }
                 self.save_config();
                 self.apply_web();
@@ -3434,7 +3544,7 @@ impl App {
                         Self::status_badge(ui, if w.on { "监听中" } else { "未开启" }, true);
                         if ui.small_button("复制链接").clicked() {
                             ui.ctx().copy_text(w.url.clone());
-                            self.toast("链接已复制", ACCENT);
+                            self.toast("链接已复制", pal().accent);
                         }
                         if ui.small_button("打开").clicked() {
                             let _ = std::process::Command::new("open").arg(&w.url).spawn();
@@ -3444,7 +3554,7 @@ impl App {
                         RichText::new(short(&w.url, 42))
                             .size(10.5)
                             .monospace()
-                            .color(TEXT),
+                            .color(pal().text),
                     );
                     ui.label(
                         RichText::new(if w.url.is_empty() || !w.url.contains("0.0.0.0") {
@@ -3453,17 +3563,17 @@ impl App {
                             "局域网可访问".to_string()
                         })
                         .size(10.5)
-                        .color(DIM),
+                        .color(pal().dim),
                     );
                 }
                 Some(w) => {
-                    ui.label(RichText::new("未监听").size(11.0).color(WARN));
+                    ui.label(RichText::new("未监听").size(11.0).color(pal().warn));
                     if let Some(e) = &w.error {
-                        ui.label(RichText::new(short(e, 120)).size(10.5).color(BAD));
+                        ui.label(RichText::new(short(e, 120)).size(10.5).color(pal().bad));
                         ui.label(
                             RichText::new("端口被占用？换个端口再试")
                                 .size(10.5)
-                                .color(DIM),
+                                .color(pal().dim),
                         );
                     }
                 }
@@ -3471,7 +3581,7 @@ impl App {
                     ui.label(
                         RichText::new("核心服务未回报（单机模式或刚启动）")
                             .size(10.5)
-                            .color(DIM),
+                            .color(pal().dim),
                     );
                 }
             }
@@ -3480,18 +3590,18 @@ impl App {
                     self.config.web_token = crate::config::gen_token();
                     self.save_config();
                     self.apply_web();
-                    self.toast("token 已重新生成，旧链接立即失效", ACCENT);
+                    self.toast("token 已重新生成，旧链接立即失效", pal().accent);
                 }
             });
             ui.label(
                 RichText::new("关掉桌面窗口后浏览器仍可用；token 就是唯一凭证")
                     .size(10.0)
-                    .color(DIM),
+                    .color(pal().dim),
             );
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("各网卡地址").size(11.0).color(DIM));
+                ui.label(RichText::new("各网卡地址").size(11.0).color(pal().dim));
                 let busy = self.net_probing.load(Ordering::Relaxed);
                 if ui
                     .add_enabled(!busy, egui::Button::new(RichText::new("自检").size(11.0)))
@@ -3522,12 +3632,12 @@ impl App {
                         RichText::new(format!("{} {}", a.ip, a.label()))
                             .size(10.5)
                             .monospace()
-                            .color(if a.is_tunnel() { DIM } else { TEXT }),
+                            .color(if a.is_tunnel() { pal().dim } else { pal().text }),
                     );
                 });
                 if copy {
                     ui.ctx().copy_text(url.clone());
-                    self.toast("链接已复制", ACCENT);
+                    self.toast("链接已复制", pal().accent);
                 }
                 if open {
                     let _ = std::process::Command::new("open").arg(&url).spawn();
@@ -3537,7 +3647,7 @@ impl App {
                     ui.label(
                         RichText::new(format!("   {}", p.text()))
                             .size(10.0)
-                            .color(if p.ok() { ACCENT } else { WARN }),
+                            .color(if p.ok() { pal().accent } else { pal().warn }),
                     );
                 }
             }
@@ -3547,7 +3657,7 @@ impl App {
         ui.label(
             RichText::new("支持 MCP 的 AI 客户端粘上这段配置，就能直接看画面、按键、点鼠标、切 USB、截图。")
                 .size(10.5)
-                .color(DIM),
+                .color(pal().dim),
         );
         let exe = std::env::current_exe()
             .map(|p| p.display().to_string())
@@ -3575,7 +3685,7 @@ impl App {
         });
         if copy_cfg {
             ui.ctx().copy_text(cfg_json.clone());
-            self.toast("MCP 配置已复制", ACCENT);
+            self.toast("MCP 配置已复制", pal().accent);
         }
         if export_cfg {
             let path = crate::config::Config::path()
@@ -3583,14 +3693,14 @@ impl App {
                 .map(|d| d.join("mcp.json"))
                 .unwrap_or_else(|| std::path::PathBuf::from("mcp.json"));
             match std::fs::write(&path, cfg_json.as_bytes()) {
-                Ok(_) => self.toast(format!("已导出：{}", path.display()), ACCENT),
-                Err(e) => self.toast(format!("导出失败：{e}"), BAD),
+                Ok(_) => self.toast(format!("已导出：{}", path.display()), pal().accent),
+                Err(e) => self.toast(format!("导出失败：{e}"), pal().bad),
             }
         }
         ui.label(
             RichText::new("GUI / 网页 / MCP 三个入口可以同时开，键鼠由核心服务统一发，不会互相抢设备")
                 .size(10.0)
-                .color(DIM),
+                .color(pal().dim),
         );
 
         Self::section(ui, "输入手感");
@@ -3636,7 +3746,7 @@ impl App {
                 self.request_confirm(Confirm::Restart);
             }
             if ui
-                .add(egui::Button::new(RichText::new("关闭被控机…").color(BAD)))
+                .add(egui::Button::new(RichText::new("关闭被控机…").color(pal().bad)))
                 .clicked()
             {
                 self.request_confirm(Confirm::Shutdown);
@@ -3672,7 +3782,7 @@ impl App {
             ] {
                 let mut b = egui::Button::new(name);
                 if tier == k {
-                    b = b.fill(ACCENT.gamma_multiply(0.25));
+                    b = b.fill(pal().accent.gamma_multiply(0.25));
                 }
                 if ui.add(b).clicked() {
                     self.set_quality(k);
@@ -3729,9 +3839,9 @@ impl App {
             ("Esc", "退出相对模式"),
         ] {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(key).size(10.5).monospace().color(TEXT));
+                ui.label(RichText::new(key).size(10.5).monospace().color(pal().text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(what).size(10.5).color(DIM));
+                    ui.label(RichText::new(what).size(10.5).color(pal().dim));
                 });
             });
         }
@@ -3743,7 +3853,7 @@ impl App {
     }
 
     fn video_panel(&mut self, ui: &mut egui::Ui) {
-        let frame = egui::Frame::NONE.fill(Color32::from_rgb(0x12, 0x13, 0x16));
+        let frame = egui::Frame::NONE.fill(pal().video);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             let avail = ui.available_rect_before_wrap();
             let (rect, resp) = ui.allocate_exact_size(
@@ -3800,14 +3910,14 @@ impl App {
                     egui::Align2::CENTER_CENTER,
                     title,
                     egui::FontId::proportional(18.0),
-                    Color32::from_rgb(0x76, 0x80, 0x8c),
+                    pal().dim,
                 );
                 ui.painter().text(
                     rect.center() + egui::vec2(0.0, 14.0),
                     egui::Align2::CENTER_CENTER,
                     hint,
                     egui::FontId::proportional(12.0),
-                    DIM,
+                    pal().dim,
                 );
             }
 
@@ -3844,7 +3954,7 @@ impl App {
                     let galley = ui.painter().layout_no_wrap(
                         text,
                         egui::FontId::monospace(11.5),
-                        Color32::from_rgb(0xc8, 0xd2, 0xdc),
+                        pal().text,
                     );
                     let pad = egui::vec2(8.0, 4.0);
                     let bg = egui::Rect::from_min_size(
@@ -3853,7 +3963,7 @@ impl App {
                     );
                     ui.painter().rect_filled(bg, 4.0, Color32::from_black_alpha(150));
                     ui.painter()
-                        .galley(bg.min + pad, galley, Color32::from_rgb(0xc8, 0xd2, 0xdc));
+                        .galley(bg.min + pad, galley, pal().text);
                 }
             }
 
@@ -3871,7 +3981,7 @@ impl App {
                     egui::Align2::CENTER_CENTER,
                     msg,
                     egui::FontId::proportional(13.0),
-                    WARN,
+                    pal().warn,
                 );
             }
 
@@ -3888,7 +3998,7 @@ impl App {
                     egui::Align2::CENTER_CENTER,
                     "相对模式已开启 · 按 Esc 释放指针",
                     egui::FontId::proportional(12.0),
-                    WARN,
+                    pal().warn,
                 );
             }
 

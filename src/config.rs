@@ -82,6 +82,8 @@ pub struct Config {
     pub hud: bool,
     /// 界面形态："sidebar"（现行侧栏）/ "toolbar"（RustDesk 风顶栏菜单）。
     pub ui_mode: String,
+    /// 主题："auto"（跟随系统）/ "dark" / "light"
+    pub theme: String,
     /// 会话笔记。
     pub notes: String,
 }
@@ -127,6 +129,7 @@ impl Default for Config {
             zoom_pct: 100.0,
             hud: false,
             ui_mode: "sidebar".into(),
+            theme: "auto".into(),
             notes: String::new(),
         }
     }
@@ -239,6 +242,9 @@ impl Config {
         }
         if !matches!(self.ui_mode.as_str(), "sidebar" | "toolbar") {
             self.ui_mode = "sidebar".into();
+        }
+        if !matches!(self.theme.as_str(), "auto" | "dark" | "light") {
+            self.theme = "auto".into();
         }
         if self.shot_dir.as_os_str().is_empty() {
             self.shot_dir = Self::default().shot_dir;
@@ -364,6 +370,7 @@ mod tests {
     fn defaults_are_sane() {
         let c = Config::default();
         assert!(c.shot_dir.ends_with("KOU"));
+        assert_eq!(c.theme, "auto");
         assert_eq!(c.record_fps, 30);
         assert!(c.audio_offset_ms >= 0);
     }
