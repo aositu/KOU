@@ -256,6 +256,8 @@ pub struct App {
     fs_bar_shown: bool,
     /// 鼠标刚离开顶部时，顶栏再撑到这一刻才收（给"移到下拉菜单上"留时间）
     fs_bar_hide_at: Option<std::time::Instant>,
+    /// 刚进沉浸模式的时刻：用来在画面底部浮一条"怎么退出"的提示
+    immersive_hint_at: Option<std::time::Instant>,
     toast: Option<(String, Instant)>,
     /// 侧栏里真正吃键盘的控件（多行输入框 / 可键入的数字框）当前有焦点。
     text_focus: bool,
@@ -351,6 +353,7 @@ impl App {
             immersive: false,
             fs_bar_shown: false,
             fs_bar_hide_at: None,
+            immersive_hint_at: None,
             toast: None,
             text_focus: false,
             pasting: Arc::new(AtomicBool::new(false)),
@@ -1184,7 +1187,8 @@ impl App {
                 window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
             }
             self.fs_bar_shown = false;
-            self.toast("沉浸模式 · ⌘/Ctrl+Shift+I 退出", pal().dim);
+            // 提示只留画面底部那一条（顶部 toast 会和它重复）
+            self.immersive_hint_at = Some(Instant::now());
         } else {
             self.toast("已退出沉浸模式", pal().dim);
         }
@@ -4106,6 +4110,46 @@ impl App {
                         toast_rect.min + egui::vec2(14.0, 6.0),
                         galley,
                         Color32::WHITE,
+                    );
+                }
+            }
+
+            // 刚进沉浸模式：画面底部浮一条"怎么退出"，4 秒后淡出。
+            // 沉浸模式下顶栏/状态条都不画，不给这条提示的话用户会不知道从哪出去。
+            if let Some(at) = self.immersive_hint_at {
+                let age = at.elapsed();
+                if age > Duration::from_secs(4) {
+                    self.immersive_hint_at = None;
+                } else {
+                    ui.ctx().request_repaint_after(Duration::from_millis(80));
+                    let alpha = if age > Duration::from_secs(3) {
+                        (1.0 - (age.as_secs_f32() - 3.0)).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let key = if cfg!(target_os = "macos") {
+                        "⌘⇧I"
+                    } else {
+                        "Ctrl+Shift+I"
+                    };
+                    let text = format!("沉浸模式 · 按 {key} 退出");
+                    let galley = ui.painter().layout_no_wrap(
+                        text,
+                        egui::FontId::proportional(14.5),
+                        Color32::from_white_alpha((245.0 * alpha) as u8),
+                    );
+                    let pad = egui::vec2(18.0, 10.0);
+                    let center = egui::pos2(rect.center().x, rect.bottom() - 54.0);
+                    let bg = egui::Rect::from_center_size(center, galley.size() + pad * 2.0);
+                    ui.painter().rect_filled(
+                        bg,
+                        egui::CornerRadius::same(10),
+                        Color32::from_black_alpha((170.0 * alpha) as u8),
+                    );
+                    ui.painter().galley(
+                        bg.min + pad,
+                        galley,
+                        Color32::from_white_alpha((245.0 * alpha) as u8),
                     );
                 }
             }
