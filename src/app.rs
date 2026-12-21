@@ -2388,18 +2388,6 @@ impl App {
     }
 
     fn menu_clip(&mut self, ui: &mut egui::Ui) {
-        if ui.button("读本机剪贴板").clicked() {
-            if let Some(t) = crate::clipboard::read() {
-                if t.trim().is_empty() {
-                    self.toast("本机剪贴板是空的", pal().warn);
-                } else {
-                    self.clipboard = t;
-                    self.toast("已读进输入框", pal().dim);
-                }
-            } else {
-                self.toast("读不到系统剪贴板（pbpaste 不可用）", pal().bad);
-            }
-        }
         if ui
             .button("发送剪贴板到被控机")
             .on_hover_text("直接发此刻本机剪贴板；有 agent 就 Unicode 直输（中文/emoji 都行），没有就 HID 逐字打字（仅 ASCII）")
@@ -4252,7 +4240,7 @@ impl App {
             ui.label(RichText::new("备用方式（没装 agent 时）").size(10.0).color(pal().dim));
         }
         ui.label(
-            RichText::new("在被控机上逐字输入（仅 ASCII；中文请用被控机自带输入法）")
+            RichText::new("走 HID 逐字打字，仅 ASCII；中文/emoji 自动转进 /clip 中转页")
                 .size(11.0)
                 .color(pal().dim),
         );
@@ -4296,38 +4284,6 @@ impl App {
             .map(|w| w.on)
             .unwrap_or(false);
         ui.add_space(2.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("读本机剪贴板")
-                .on_hover_text("把主控机系统剪贴板读进下面的输入框")
-                .clicked()
-            {
-                match Self::system_clipboard_read() {
-                    Some(t) if !t.is_empty() => {
-                        let n = t.chars().count();
-                        self.clipboard = t;
-                        self.toast(format!("已读入系统剪贴板（{n} 字）"), pal().accent);
-                    }
-                    _ => self.toast("系统剪贴板是空的（或读不到）", pal().warn),
-                }
-            }
-            if ui
-                .add_enabled(
-                    connected && !sending,
-                    egui::Button::new("发送本机剪贴板"),
-                )
-                .on_hover_text("读系统剪贴板并逐字打到被控机（走 HID，仅 ASCII 可靠）")
-                .clicked()
-            {
-                match Self::system_clipboard_read() {
-                    Some(t) if !t.is_empty() => {
-                        self.clipboard = t;
-                        self.paste();
-                    }
-                    _ => self.toast("系统剪贴板是空的（或读不到）", pal().warn),
-                }
-            }
-        });
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(bridge_on, egui::Button::new("取回被控机"))
