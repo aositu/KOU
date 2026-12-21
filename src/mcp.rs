@@ -357,7 +357,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "kvm_status",
-            "description": "查看 KVM 卡连接状态、USB 切换状态、键盘鼠标活动位、视频流状态。先调这个确认设备在线。",
+            "description": "查看 KVM 卡连接状态、键盘锁定键（NUM/CAPS/SCRL）、视频流状态。先调这个确认设备在线。",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
@@ -438,17 +438,6 @@ fn tools() -> Value {
             }
         },
         {
-            "name": "kvm_usb_switch",
-            "description": "切换 KVM 卡的 USB 数据线走向：host=接本机（本机当键盘用）、target=接被控机（被控机能识别键鼠）、off=断电悬空。危险操作：切到 off 相当于拔掉被控机的键盘鼠标。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "target": { "type": "string", "enum": ["host", "target", "off", "query"], "description": "目标状态" }
-                },
-                "required": ["target"]
-            }
-        },
-        {
             "name": "kvm_clip_get",
             "description": "取回被控机剪贴板：读剪贴板中转槽（被控机需在浏览器打开 /clip 并点过「上传给主控」），返回文本并同时写进本机系统剪贴板。KVM 卡没有数据回传通道，所以这是被控机→主控唯一的通路。",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
@@ -468,11 +457,6 @@ fn tools() -> Value {
                 },
                 "required": ["text"]
             }
-        },
-        {
-            "name": "kvm_reset",
-            "description": "软复位 KVM 卡上的 MCU（等同于重新插拔卡，不影响被控机）。",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "kvm_devices",
@@ -690,36 +674,6 @@ fn call_tool(srv: &mut Server, name: &str, args: &Value) -> Result<(String, Opti
             crate::netinfo::http_request("POST", &url, &cfg.web_token, Some(text))
                 .map_err(|e| anyhow!("{e}（浏览器访问没开？）"))?;
             Ok((json!({ "ok": true, "chars": text.chars().count() }).to_string(), None))
-        }
-        "kvm_usb_switch" => {
-            let target = args
-                .get("target")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("缺少 target 参数"))?;
-            let sub = match target {
-                "off" | "none" => SWITCH_FLOAT,
-                "host" | "master" => SWITCH_MASTER,
-                "target" => SWITCH_TARGET,
-                "query" => SWITCH_QUERY,
-                other => return Err(anyhow!("不认识的 target：{other}")),
-            };
-            srv.send(switch_packet(sub));
-            if sub == SWITCH_QUERY {
-                srv.service.query_switch();
-                std::thread::sleep(Duration::from_millis(200));
-                let s = srv.shared.switch();
-                let text = json!({
-                    "power": s.map(|x| x.power),
-                    "data_to_target": s.map(|x| x.direction_target),
-                    "enabled": s.map(|x| x.enabled),
-                });
-                return Ok((text.to_string(), None));
-            }
-            Ok((format!("USB 切换 → {target}"), None))
-        }
-        "kvm_reset" => {
-            srv.send(reset_packet());
-            Ok(("已发送 MCU 软复位".to_string(), None))
         }
         "kvm_devices" => {
             let kvm: Vec<Value> = srv

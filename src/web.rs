@@ -923,15 +923,12 @@ const PAGE: &str = r##"<!doctype html>
 <div class="kbdwire">点一下画面即可接管键鼠（键盘事件只在画面获得焦点后发送）</div>
 <div class="wrap">
   <div class="card"><h3>链路</h3>
-    <div class="kv"><span>被控机方向</span><b id="dir">—</b></div>
-    <div class="kv"><span>供电</span><b id="pwr">—</b></div>
+    <div class="kv"><span>键鼠方向</span><b>固定接被控机</b></div>
     <div class="kv"><span>运行时长</span><b id="up">—</b></div>
   </div>
-  <div class="card"><h3>MCU 状态位</h3>
-    <div class="kv"><span>就绪</span><b id="s-ready">—</b></div>
-    <div class="kv"><span>键盘活动</span><b id="s-kbd">—</b></div>
-    <div class="kv"><span>鼠标活动</span><b id="s-mouse">—</b></div>
+  <div class="card"><h3>键盘锁定状态</h3>
     <div class="kv"><span>LED</span><b id="s-leds">—</b></div>
+    <div class="kv" style="display:block;color:#5f6772;font-size:11px;margin-top:4px">来自被控机 LED 回报（实测准确）。固件不上报「就绪 / 键盘活动 / 鼠标活动 / USB1 / USB2」，这些位恒为 0，不再显示。</div>
   </div>
   <div class="card"><h3>设备</h3><div id="devs" class="kv" style="display:block">—</div></div>
   <div class="card"><h3>被控机直通（agent）</h3>
@@ -969,13 +966,7 @@ async function tick() {
     document.getElementById('ver').textContent = 'v' + s.version;
     document.getElementById('sent').textContent = '发包 ' + s.packets_sent;
     document.getElementById('up').textContent = s.uptime_s + 's';
-    const sw = s.switch || {};
-    document.getElementById('dir').textContent = sw.direction_target === undefined ? '—' : (sw.direction_target ? '被控机' : '上位机');
-    document.getElementById('pwr').textContent = sw.power === undefined ? '—' : (sw.power ? '接通' : '断电');
     const m = s.mcu || {};
-    document.getElementById('s-ready').textContent = onoff(m.ready);
-    document.getElementById('s-kbd').textContent = onoff(m.keyboard_active);
-    document.getElementById('s-mouse').textContent = onoff(m.mouse_active);
     document.getElementById('s-leds').textContent = 'NUM ' + onoff(m.num) + ' / CAPS ' + onoff(m.caps) + ' / SCRL ' + onoff(m.scroll);
     document.getElementById('devs').innerHTML = (s.devices && s.devices.length)
       ? s.devices.map(d => '<div class="kv"><span>' + d + '</span></div>').join('')

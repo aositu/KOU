@@ -345,7 +345,6 @@ pub struct App {
     /// 两栏的搜索框（按名字过滤当前目录）
     fs_local_filter: String,
     fs_remote_filter: String,
-    rgb: [u8; 3],
     show_log: bool,
     fullscreen: bool,
     /// 沉浸模式：全屏 + 一个栏都不画，鼠标贴屏幕顶部也不浮出顶栏
@@ -484,7 +483,6 @@ impl App {
                 .filter(|w| w[0] == "--send")
                 .map(|w| std::path::PathBuf::from(&w[1]))
                 .collect(),
-            rgb: [0x20, 0xC0, 0x80],
             show_log: false,
             fullscreen: false,
             immersive: false,
@@ -1749,17 +1747,9 @@ impl App {
         if self.immersive {
             // 沉浸：顶栏彻底不画，鼠标贴顶也不浮出；⌘⇧I 退出
         } else if !self.fullscreen || self.config.fs_pin_bar {
-            if self.config.ui_mode == "toolbar" {
-                self.rs_bar(ui, window, false);
-            } else {
-                self.toolbar(ui, window, false);
-            }
+            self.rs_bar(ui, window, false);
         } else if self.fs_bar_wanted(ui.ctx()) {
-            if self.config.ui_mode == "toolbar" {
-                self.floating_rs_bar(ui.ctx(), window);
-            } else {
-                self.floating_toolbar(ui.ctx(), window);
-            }
+            self.floating_rs_bar(ui.ctx(), window);
         }
         // 全屏时把状态条让给画面；沉浸模式连状态条一起收掉
         if !self.fullscreen && !self.immersive {
@@ -1955,24 +1945,6 @@ impl App {
         }
         want
     }
-
-    /// 浮层顶栏：铺满窗口宽度、盖在画面之上，不参与布局，所以画面不会跳动。
-    fn floating_toolbar(&mut self, ctx: &egui::Context, window: &Window) {
-        let rect = ctx.content_rect();
-        // 鼠标一到屏幕顶部，macOS 会把菜单栏滑下来（约 24~37px），正好盖在浮层上——
-        // 用户看到的就是"按钮被切掉半个"。所以浮层从屏幕顶端铺满宽度画，但顶部留
-        // MENU_BAR_INSET 的同色留白当作让位区（菜单栏下来正好压在这段空白上），
-        // 按钮行排在留白之下，视觉上像一条从顶部滑下来的面板。
-        let area = egui::Area::new(egui::Id::new("fs-toolbar"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(rect.left_top())
-            .show(ctx, |ui| {
-                ui.set_width(rect.width());
-                self.toolbar(ui, window, true);
-            });
-        self.fs_bar_rect = Some(area.response.rect);
-    }
-
     fn floating_rs_bar(&mut self, ctx: &egui::Context, window: &Window) {
         let rect = ctx.content_rect();
         let area = egui::Area::new(egui::Id::new("fs-rsbar"))
@@ -2060,10 +2032,6 @@ impl App {
                 });
                 ui.menu_button("剪贴板 ▾", |ui| {
                     self.menu_clip(ui);
-                    close_menu_on_leave(ui);
-                });
-                ui.menu_button("USB ▾", |ui| {
-                    self.menu_usb(ui);
                     close_menu_on_leave(ui);
                 });
                 ui.menu_button("被控机 ▾", |ui| {
@@ -2243,39 +2211,11 @@ impl App {
             self.enter_relative(window);
         }
         ui.separator();
-        if ui.checkbox(&mut self.config.swap_lr, "交换左右键").changed() {
-            dirty = true;
-        }
-        if ui.checkbox(&mut self.config.invert_wheel, "反转滚轮").changed() {
-            dirty = true;
-        }
-        if ui
-            .add(egui::Slider::new(&mut self.config.pointer_gain, 0.3..=3.0).text("指针灵敏度"))
-            .changed()
-        {
-            dirty = true;
-        }
-        let mut hold = self.key_hold_ms as i32;
-        if ui
-            .add(egui::Slider::new(&mut hold, 5..=300).suffix(" ms").text("按键保持"))
-            .changed()
-        {
-            self.key_hold_ms = hold.clamp(5, 300) as u32;
-            self.config.key_hold_ms = self.key_hold_ms;
-            dirty = true;
-        }
-        ui.separator();
-        if ui.button("Ctrl+Alt+Del").clicked() {
-            if let Some(service) = &self.service {
-                service.send_urgent(keyboard_packet(MOD_LCTRL | MOD_LALT, &[0x4C]));
-                service.send_urgent(keyboard_packet(0, &[]));
-            }
-        }
+        // 交换左右键 / 反转滚轮 / 灵敏度 / 按键保持 都收进侧栏「输入手感」，菜单不再重复一份。
+        // Ctrl+Alt+Del 在「软键盘」区有，密码输入和重启/关机在「锁定与电源」区有，
+        // 这里只留日常高频：锁定被控机、热键卡住时松修饰键。
         if ui.button("Win+L 锁定被控机").clicked() {
             self.send_lock();
-        }
-        if ui.button("输入被控机密码").clicked() {
-            self.send_host_password();
         }
         if ui.button("松开所有修饰键").clicked() {
             self.held_mods = 0;
@@ -2285,12 +2225,14 @@ impl App {
                 service.send_urgent(p);
             }
         }
-        ui.separator();
-        if ui.button("重启被控机…").clicked() {
-            self.request_confirm(Confirm::Restart);
-        }
-        if ui.button("关闭被控机…").clicked() {
-            self.request_confirm(Confirm::Shutdown);
+        let mut hold = self.key_hold_ms as i32;
+        if ui
+            .add(egui::Slider::new(&mut hold, 5..=300).suffix(" ms").text("按键保持"))
+            .changed()
+        {
+            self.key_hold_ms = hold.clamp(5, 300) as u32;
+            self.config.key_hold_ms = self.key_hold_ms;
+            dirty = true;
         }
         if dirty {
             self.save_config();
@@ -2303,10 +2245,18 @@ impl App {
                 self.clipboard = t;
             }
         }
-        if ui.button("发送到被控机（逐字输入）").clicked() {
+        if ui
+            .button("发送到被控机")
+            .on_hover_text("有 agent 就 Unicode 直输（中文/emoji 都行）；没有就退回 HID 逐字打字（仅 ASCII）")
+            .clicked()
+        {
             self.paste();
         }
-        if ui.button("从被控机取回（中转）").clicked() {
+        if ui
+            .button("从被控机取回（中转槽）")
+            .on_hover_text("读中转页里被控机粘贴上来的内容")
+            .clicked()
+        {
             self.fetch_remote_clip();
         }
         ui.separator();
@@ -2328,49 +2278,11 @@ impl App {
         );
     }
 
+    /// USB 切换入口已从界面撤掉：实测这台卡对 0x6F 无响应（见 side_panel 里的说明）。
+    /// 报文构造留在 protocol.rs（switch_packet / parse_switch），固件补上后可以直接恢复 UI。
+    #[allow(dead_code)]
     fn menu_usb(&mut self, ui: &mut egui::Ui) {
-        let connected = self.connected();
-        for (label, sub) in [
-            ("切到上位机（USB1）", SWITCH_MASTER),
-            ("切到被控机（USB2）", SWITCH_TARGET),
-            ("断开数据（悬空）", SWITCH_FLOAT),
-            ("查询当前状态", SWITCH_QUERY),
-        ] {
-            if ui
-                .add_enabled(connected, egui::Button::new(label))
-                .clicked()
-            {
-                if let Some(service) = &self.service {
-                    service.send(switch_packet(sub));
-                    service.query_switch();
-                }
-            }
-        }
-        ui.separator();
-        let st = self.shared.status();
-        match st {
-            Some(st) => {
-                ui.label(
-                    RichText::new(format!(
-                        "USB1 {} · USB2 {} · NUM {} · CAPS {}",
-                        if st.usb1_ok() { "通" } else { "断" },
-                        if st.usb2_ok() { "通" } else { "断" },
-                        if st.num_lock() { "开" } else { "关" },
-                        if st.caps_lock() { "开" } else { "关" },
-                    ))
-                    .size(11.0)
-                    .color(pal().dim),
-                );
-            }
-            None => {
-                ui.label(RichText::new("状态未知").size(11.0).color(pal().dim));
-            }
-        }
-        ui.separator();
-        let danger = egui::Button::new(RichText::new("重置 MCU").color(pal().bad));
-        if ui.add_enabled(connected, danger).clicked() {
-            self.reset_mcu();
-        }
+        let _ = ui;
     }
 
     /// 「被控机」下拉：信息 / 阻止输入 / 聊天 / 终端 / 文件
@@ -2396,25 +2308,10 @@ impl App {
                 service.agent_more(serde_json::json!({"cmd": "agent", "action": "ime_check"}));
             }
         }
-        if ui
-            .add_enabled(ready, egui::Button::new("修复中文输入（改注册表）"))
-            .on_hover_text("被控机 agent 需要 --allow-fix；只在程序文件还在、只是布局没注册时才会动注册表")
-            .clicked()
-        {
-            if let Some(service) = &self.service {
-                service.agent_more(serde_json::json!({"cmd": "agent", "action": "ime_fix"}));
-            }
-        }
-        let blocked = ag.as_ref().map(|a| a.blocked).unwrap_or(false);
-        let mut b = blocked;
-        if ui
-            .add_enabled(ready, egui::Checkbox::new(&mut b, "阻止被控机本机键鼠"))
-            .changed()
-        {
-            if let Some(service) = &self.service {
-                service.agent_more(serde_json::json!({"cmd": "agent", "action": "block", "on": b}));
-            }
-        }
+        // 「修复中文输入」去掉了：那台 Windows 精简版把输入法组件删了，改注册表变不出输入法，
+        // 点了只会得到"还是打不出中文"。体检留着头，能看清缺的是什么。
+        // 「阻止本机键鼠」也挪回侧栏：它需要管理员 agent，且 agent 掉线后可能还处于屏蔽态，
+        // 不该在菜单里随手可点。
         ui.separator();
         if ui.add_enabled(ready, egui::Button::new("聊天…")).clicked() {
             self.show_chat = true;
@@ -3631,238 +3528,6 @@ impl App {
         }
         ui.label(RichText::new("存在本地配置里").size(11.0).color(pal().dim));
     }
-
-    fn toolbar(&mut self, ui: &mut egui::Ui, window: &Window, floating: bool) {
-        let st = self.shared.status();
-        let mut frame = egui::Frame::NONE
-            .fill(pal().panel)
-            .stroke(egui::Stroke::new(0.0, pal().line))
-            .inner_margin(egui::Margin::symmetric(12, 8));
-        if floating {
-            // 浮层：铺满宽度、从屏幕最顶端开始，上边不留圆角，
-            // 顶部那 MENU_BAR_INSET 的高度做成同色留白（菜单栏滑下来正好盖住它），
-            // 于是看起来就是一条"从顶部滑下来的工具栏"，而不是悬空卡片。
-            frame = frame
-                .inner_margin(egui::Margin {
-                    left: 12,
-                    right: 12,
-                    top: 8 + MENU_BAR_INSET as i8,
-                    bottom: 8,
-                })
-                .corner_radius(egui::CornerRadius {
-                    nw: 0,
-                    ne: 0,
-                    sw: 10,
-                    se: 10,
-                })
-                .shadow(egui::epaint::Shadow {
-                    offset: [0, 6],
-                    blur: 18,
-                    spread: 0,
-                    color: egui::Color32::from_black_alpha(150),
-                });
-        }
-        frame
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let connected = self.connected() && self.shared.is_connected();
-                    let (dot, text) = if connected {
-                        (pal().accent, "已连接")
-                    } else {
-                        (pal().bad, "未连接")
-                    };
-                    egui::Frame::NONE
-                        .fill(dot.gamma_multiply(0.16))
-                        .stroke(egui::Stroke::new(1.0, dot.gamma_multiply(0.5)))
-                        .corner_radius(egui::CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(9, 3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                ui.label(RichText::new("●").color(dot).size(10.0));
-                                ui.label(RichText::new(text).size(12.0).color(dot).strong());
-                            });
-                        });
-
-                    if connected {
-                        if ui.button("断开").clicked() {
-                            self.disconnect();
-                        }
-                        if ui.button("重置 MCU").clicked() {
-                            self.reset_mcu();
-                        }
-                    } else {
-                        if ui.button("连接").clicked() {
-                            self.connect();
-                        }
-                        if ui.button("重新扫描").clicked() {
-                            self.refresh_devices();
-                        }
-                    }
-
-                    ui.separator();
-
-                    // MCU 状态位
-                    match st {
-                        Some(st) => {
-                            // 实测（2026-12-20，注入 NumLock/CapsLock/ScrollLock 逐位对照）：
-                            //   NUM/CAPS/SCRL 准确，跟随被控机下发的 LED 状态；
-                            //   USB1/USB2 恒为 0（此时键鼠实际可用），不可信，只当固件调试信息。
-                            let raw = format!(
-                                "USB1 {} · USB2 {} · NUM {} · CAPS {} · SCRL {}",
-                                if st.usb1_ok() { "通" } else { "断" },
-                                if st.usb2_ok() { "通" } else { "断" },
-                                if st.num_lock() { "开" } else { "关" },
-                                if st.caps_lock() { "开" } else { "关" },
-                                if st.scroll_lock() { "开" } else { "关" },
-                            );
-                            Self::status_badge(ui, "就绪", st.ready());
-                            // 锁定键：实测跟随被控机 LED，打出来全是大小写/数字键没反应时一眼能看出
-                            let mut locks: Vec<&str> = Vec::new();
-                            if st.caps_lock() {
-                                locks.push("CAPS");
-                            }
-                            if st.num_lock() {
-                                locks.push("NUM");
-                            }
-                            if st.scroll_lock() {
-                                locks.push("SCRL");
-                            }
-                            if !locks.is_empty() {
-                                ui.label(
-                                    RichText::new(locks.join(" · ")).size(11.0).color(pal().warn),
-                                )
-                                .on_hover_text("被控机当前处于这些锁定状态（来自被控机 LED 回报）");
-                            }
-                            ui.label(RichText::new("状态位").size(10.5).color(pal().dim))
-                                .on_hover_text(format!(
-                                    "固件上报的原始状态位\n{raw}\n\n实测（注入按键逐位对照）：\n· NUM / CAPS / SCRL：准，跟随被控机的 LED 状态\n· USB1 / USB2：恒为「断」，此时键鼠实际可用，不可信\n键鼠到底通不通，看「已发 N 包」和画面是否跟随。"
-                                ));
-                            let sent = self.shared.packets_sent();
-                            if sent > 0 {
-                                ui.label(
-                                    RichText::new(format!("已发 {sent} 包"))
-                                        .size(12.0)
-                                        .color(pal().dim),
-                                );
-                            }
-                        }
-                        None => {
-                            ui.label(RichText::new("状态未知").size(12.0).color(pal().dim));
-                        }
-                    }
-
-                    ui.separator();
-                    ui.label(RichText::new("视频").size(12.0).color(pal().dim));
-                    let cam_text = self
-                        .cameras
-                        .get(self.cam_sel)
-                        .map(|c| c.display())
-                        .unwrap_or_else(|| "未找到摄像头".into());
-                    let cam_short = short(cam_text.split('（').next().unwrap_or(&cam_text).trim(), 18);
-                    egui::ComboBox::from_id_salt("camera")
-                        .selected_text(RichText::new(cam_short).size(12.0))
-                        .width(200.0)
-                        .show_ui(ui, |ui| {
-                            for (i, cam) in self.cameras.iter().enumerate() {
-                                ui.selectable_value(&mut self.cam_sel, i, cam.display());
-                            }
-                        });
-                    if ui.button("刷新").clicked() {
-                        self.refresh_cameras();
-                    }
-                    if self.video.is_some() {
-                        if ui.button("停止").clicked() {
-                            self.stop_video();
-                        }
-                    } else if ui.button("开播").clicked() {
-                        self.start_video();
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let side_hint = if self.config.show_side {
-                            "隐藏右侧控制栏（Cmd/Ctrl+Shift+B）"
-                        } else {
-                            "显示右侧控制栏（Cmd/Ctrl+Shift+B）"
-                        };
-                        let side_btn = egui::Button::new(RichText::new("▤ 侧栏").size(12.0));
-                        let side_btn = if self.config.show_side {
-                            side_btn
-                        } else {
-                            side_btn.fill(pal().accent.gamma_multiply(0.18))
-                        };
-                        if ui.add(side_btn).on_hover_text(side_hint).clicked() {
-                            self.toggle_side_panel();
-                        }
-                        if ui
-                            .button(if self.fullscreen { "退出全屏" } else { "全屏" })
-                            .on_hover_text("Cmd/Ctrl+Shift+F")
-                            .clicked()
-                        {
-                            self.toggle_fullscreen(window);
-                        }
-                        if ui
-                            .button("沉浸")
-                            .on_hover_text("全屏并隐藏所有栏，只剩画面（Cmd/Ctrl+Shift+I）")
-                            .clicked()
-                        {
-                            self.toggle_immersive(window);
-                        }
-                        if self.fullscreen {
-                            // 全屏里顶栏随时会藏起来，这里放个一眼能找到的开关
-                            let pin_label = if self.config.fs_pin_bar {
-                                "顶栏常显"
-                            } else {
-                                "顶栏自动"
-                            };
-                            let pin_btn = egui::Button::new(RichText::new(pin_label).size(11.5));
-                            let pin_btn = if self.config.fs_pin_bar {
-                                pin_btn.fill(pal().accent.gamma_multiply(0.18))
-                            } else {
-                                pin_btn
-                            };
-                            if ui
-                                .add(pin_btn)
-                                .on_hover_text("全屏时顶栏是否常显（Cmd/Ctrl+Shift+T）")
-                                .clicked()
-                            {
-                                self.toggle_fs_pin_bar();
-                            }
-                        }
-                        let rec_label = if self.is_recording() {
-                            format!("⏹ 停止 {}", self.record_elapsed_text())
-                        } else {
-                            "⏺ 录制".to_string()
-                        };
-                        let rec_btn = egui::Button::new(
-                            RichText::new(rec_label)
-                                .color(if self.is_recording() { Color32::WHITE } else { pal().bad })
-                                .strong(),
-                        )
-                        .fill(if self.is_recording() {
-                            Color32::from_rgb(0x8c, 0x1f, 0x1f)
-                        } else {
-                            Color32::TRANSPARENT
-                        });
-                        if ui
-                            .add_enabled(self.video.is_some(), rec_btn)
-                            .on_hover_text("录制成 MP4，存到录像目录（Cmd/Ctrl+Shift+R）")
-                            .clicked()
-                        {
-                            self.toggle_recording();
-                        }
-                        if ui
-                            .add_enabled(self.video.is_some(), egui::Button::new("📷 截图"))
-                            .on_hover_text("保存 PNG 到截图目录并复制到剪贴板（Cmd/Ctrl+Shift+S）")
-                            .clicked()
-                        {
-                            self.take_shot();
-                        }
-                    });
-                });
-            });
-    }
-
     /// 底部状态条：一眼看到画面参数、发包量、录制时长。
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("status")
@@ -4116,6 +3781,36 @@ impl App {
             ui.label(RichText::new(short(&err, 120)).size(11.0).color(pal().bad));
         }
 
+        // 摄像头选择原来只在旧顶栏里，顶栏统一后挪到这里（换采集源属于"设置"，不是高频操作）
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("摄像头").size(11.0).color(pal().dim));
+            let cam_text = self
+                .cameras
+                .get(self.cam_sel)
+                .map(|c| c.display())
+                .unwrap_or_else(|| "未找到摄像头".into());
+            let cam_short =
+                short(cam_text.split('（').next().unwrap_or(&cam_text).trim(), 22);
+            egui::ComboBox::from_id_salt("camera-side")
+                .selected_text(RichText::new(cam_short).size(11.5))
+                .width(160.0)
+                .show_ui(ui, |ui| {
+                    for (i, cam) in self.cameras.iter().enumerate() {
+                        ui.selectable_value(&mut self.cam_sel, i, cam.display());
+                    }
+                });
+            if ui.small_button("刷新").clicked() {
+                self.refresh_cameras();
+            }
+            if self.video.is_some() {
+                if ui.small_button("停止").clicked() {
+                    self.stop_video();
+                }
+            } else if ui.small_button("开播").clicked() {
+                self.start_video();
+            }
+        });
+
         Self::section(ui, "截图与录制");
         ui.horizontal(|ui| {
             if ui
@@ -4269,15 +3964,6 @@ impl App {
                 {
                     if let Some(service) = &self.service {
                         service.agent_more(serde_json::json!({"cmd": "agent", "action": "ime_check"}));
-                    }
-                }
-                if ui
-                    .add_enabled(ready, egui::Button::new("修复").small())
-                    .on_hover_text("需要 agent 以 --allow-fix 启动")
-                    .clicked()
-                {
-                    if let Some(service) = &self.service {
-                        service.agent_more(serde_json::json!({"cmd": "agent", "action": "ime_fix"}));
                     }
                 }
             });
@@ -4691,60 +4377,24 @@ impl App {
         ui.small("太短会被被控机的 HID 轮询漏掉（实测 5ms 全丢、40ms 稳定）");
 
         ui.add_space(6.0);
-        Self::section(ui, "USB 切换 / 供电");
-        ui.horizontal_wrapped(|ui| {
-            for (label, sub) in [
-                ("上位机", SWITCH_MASTER),
-                ("被控机", SWITCH_TARGET),
-                ("断开/断电", SWITCH_FLOAT),
-                ("查询", SWITCH_QUERY),
-            ] {
-                if ui
-                    .add_enabled(connected, egui::Button::new(label))
-                    .clicked()
-                {
-                    if let Some(service) = &self.service {
-                        service.send(switch_packet(sub));
-                        service.query_switch();
-                        self.shared.log(format!("USB 切换：{label}"));
-                    }
-                }
-            }
-        });
-        match self.shared.switch() {
-            Some(sw) => {
-                ui.label(
-                    RichText::new(format!(
-                        "供电 {} · 数据线 {} · 使能 {}",
-                        if sw.power { "接通" } else { "断电" },
-                        if sw.direction_target { "被控端" } else { "上位机" },
-                        if sw.enabled { "是" } else { "否" }
-                    ))
-                    .size(11.0)
-                    .color(pal().dim),
-                );
-            }
-            None => {
-                ui.label(RichText::new("切换状态未知").size(11.0).color(pal().dim));
-            }
-        }
-        // 指示灯（WS2812B）：固件自动模式会按状态色覆盖手写值，只有固件切手动色时才留得住，
-        // 所以这里不再单独占一个区块，只留一行工具入口。
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("指示灯颜色").size(11.0).color(pal().dim)).on_hover_text(
-                "固件在自动模式下会按连接/切换状态覆盖颜色；手写值只在固件切到手动色时有效",
-            );
-            ui.color_edit_button_srgb(&mut self.rgb);
-            if ui
-                .add_enabled(connected, egui::Button::new("写入").small())
-                .clicked()
-            {
-                if let Some(service) = &self.service {
-                    service.send(rgb_packet(self.rgb[0], self.rgb[1], self.rgb[2]));
-                    self.shared.log("已写入 WS2812B 颜色（固件处于自动模式时会被状态色覆盖）");
-                }
-            }
-        });
+        Self::section(ui, "USB 切换 / MCU");
+        // 这里原本有「上位机 / 被控机 / 断开」三个按钮 + 查询 + 供电状态行 + 指示灯颜色 + 重置 MCU。
+        // 2026-12-21 实测（报文 6f 00 <sub> 00 …，与键盘报文同一封装）：
+        //   · 切到上位机（sub=1）/ 断开（sub=0）之后，被控机光标照样跟手 → 切换不生效；
+        //   · 查询（sub=3）不应答，switch 恒 null；复位（0x04）后 hidapi 没有断开重枚举。
+        // 也就是说这版固件只实现了 0x01 键盘 / 0x02 鼠标 / 0x03 读状态（部分位）。
+        // 报文与解析都留着（protocol.rs 的 switch_packet / parse_switch / reset_packet），
+        // 固件补上后把按钮加回来即可；现在不摆按钮，免得点了以为坏了。
+        ui.label(
+            RichText::new("当前固件未实现：USB 走向切换、切换状态回读、MCU 软复位。")
+                .size(10.5)
+                .color(pal().warn),
+        );
+        ui.label(
+            RichText::new("键鼠默认固定接在被控机一侧，可以直接用；画面卡死时拔插一次这张卡。")
+                .size(10.5)
+                .color(pal().dim),
+        );
 
         Self::section(ui, "远程访问（浏览器）");
         let bus = self.service.as_ref().map(|s| s.is_bus()).unwrap_or(false);
@@ -5059,21 +4709,6 @@ impl App {
         });
 
         ui.add_space(6.0);
-        Self::section(ui, "界面形态");
-        ui.horizontal(|ui| {
-            let mut mode = self.config.ui_mode.clone();
-            ui.radio_value(&mut mode, "sidebar".to_string(), "侧栏");
-            ui.radio_value(&mut mode, "toolbar".to_string(), "顶栏菜单");
-            if mode != self.config.ui_mode {
-                self.config.ui_mode = mode;
-                if self.config.ui_mode == "toolbar" {
-                    self.config.show_side = false;
-                }
-                self.save_config();
-            }
-        });
-        ui.small("顶栏菜单 = RustDesk 风：显示/键盘/剪贴板/USB/笔记 五个下拉，侧栏变成可选的「全部设置」");
-
         Self::section(ui, "笔记");
         let r = ui.add(
             egui::TextEdit::multiline(&mut self.config.notes)
