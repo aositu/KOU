@@ -950,6 +950,14 @@ impl Service {
         }
     }
 
+    /// 换采集设备：`None` = 自动（优先采集卡）。总线模式返回 true。
+    pub fn set_video_device(&self, name: Option<&str>) -> bool {
+        match self {
+            Service::Local(_) => false,
+            Service::Bus(b) => b.set_video_device(name),
+        }
+    }
+
     /// 换采集分辨率：总线模式交给核心服务重开采集卡，单机模式返回 false。
     pub fn set_video_res(&self, res: &str) -> bool {
         match self {

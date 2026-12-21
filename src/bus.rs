@@ -102,6 +102,10 @@ struct Hub {
     rec_tx: Sender<RecMsg>,
     /// 换分辨率：给采集监督线程发"重开采集 + 想要的尺寸"
     vid_tx: Mutex<Option<Sender<Option<(u32, u32)>>>>,
+    /// 换采集设备：给采集监督线程发设备名（空串 = 回到自动挑采集卡）
+    dev_tx: Mutex<Option<Sender<String>>>,
+    /// 当前真正在采的设备名（给状态快照用，GUI 显示"正在用哪台"）
+    video_dev: Arc<Mutex<Option<String>>>,
     /// 被控机 agent 会话（TCP 7799，双向剪贴板）
     agent: Arc<crate::agent::AgentHub>,
 }
@@ -215,6 +219,11 @@ fn snapshot(hub: &Hub) -> Value {
             )
         })
         .unwrap_or((None, 0, 0));
+    let video_dev = hub
+        .video_dev
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
     json!({
         "ev": "status",
         "connected": shared.is_connected(),
@@ -224,7 +233,7 @@ fn snapshot(hub: &Hub) -> Value {
         "devices": devices,
         "mcu": mcu.map(|s| json!({"leds": s.leds, "flags": s.flags, "led_auto": s.led_auto})),
         "switch": sw.map(|s| json!({"power": s.power, "dir": s.direction_target, "enabled": s.enabled})),
-        "video": {"format": format, "frames": frames, "fps": fps},
+        "video": {"format": format, "frames": frames, "fps": fps, "device": video_dev},
         "web": web_snapshot(hub),
         "record": record_snapshot(hub),
         "agent": agent_snapshot(hub),
@@ -828,7 +837,7 @@ fn handle_client(stream: UnixStream, hub: Arc<Hub>) {
                 let _ = out_tx.send(json_msg(&snapshot(&hub)));
             }
         "video" => {
-                // 换采集分辨率："" / "auto" 表示回到自动挑最高档
+                // 换分辨率："" / "auto" 表示回到自动挑最高档
                 let want = match v["res"].as_str().unwrap_or("") {
                     "" | "auto" => None,
                     s => video::parse_size(s),
@@ -837,6 +846,19 @@ fn handle_client(stream: UnixStream, hub: Arc<Hub>) {
                     if let Some(tx) = g.as_ref() {
                         let _ = tx.send(want);
                     }
+                }
+                // 换采集设备：带了 device 字段就重开采集（"" = 自动挑采集卡）
+                if let Some(dev) = v.get("device").and_then(|d| d.as_str()) {
+                    let dev = dev.trim().to_string();
+                    if let Ok(g) = hub.dev_tx.lock() {
+                        if let Some(tx) = g.as_ref() {
+                            let _ = tx.send(dev.clone());
+                        }
+                    }
+                    hub.shared.log(format!(
+                        "切换采集设备：{}",
+                        if dev.is_empty() { "自动（优先采集卡）".into() } else { dev }
+                    ));
                 }
                 let _ = out_tx.send(json_msg(&snapshot(&hub)));
             }
@@ -904,7 +926,11 @@ fn encode_jpeg(frame: &Frame, quality: u8) -> Option<Vec<u8>> {
 /// 以前的写法是「配置没指定就取第一台」，而 macOS 枚举摄像头时第一台几乎总是
 /// MacBook 内置相机 —— 于是核心服务抓了一路笔记本摄像头当被控机画面，看起来
 /// 就是「采集不到画面」。这里按优先级排好序再逐台尝试打开。
-fn start_camera(cfg: &Config, notify: Notify) -> Option<VideoLink> {
+fn start_camera(
+    cfg: &Config,
+    notify: Notify,
+    dev_out: Option<&Mutex<Option<String>>>,
+) -> Option<VideoLink> {
     let cams = video::list_cameras().ok()?;
     if cams.is_empty() {
         log::warn!("核心服务：系统里没有枚举到任何摄像头/采集卡");
@@ -941,12 +967,22 @@ fn start_camera(cfg: &Config, notify: Notify) -> Option<VideoLink> {
                     order.len(),
                     i + 1
                 );
+                if let Some(m) = dev_out {
+                    if let Ok(mut g) = m.lock() {
+                        *g = Some(entry.label.clone());
+                    }
+                }
                 return Some(link);
             }
             Err(e) => log::warn!("打开 {} 失败：{e:#}", entry.display()),
         }
     }
     log::warn!("核心服务启动采集失败：所有候选设备都打不开");
+    if let Some(m) = dev_out {
+        if let Ok(mut g) = m.lock() {
+            *g = None;
+        }
+    }
     None
 }
 
@@ -981,12 +1017,14 @@ pub fn run_core() -> Result<()> {
     service.refresh_devices();
 
     let cfg = Config::load();
-    let video_link = start_camera(&cfg, Arc::new(|| {}));
+    let video_dev: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let video_link = start_camera(&cfg, Arc::new(|| {}), Some(&video_dev));
     let video_shared = video_link.as_ref().map(|l| Arc::clone(&l.shared));
 
     let (rec_tx, rec_rx) = bounded::<RecMsg>(6);
     // 换分辨率通道必须早于 sync_web 建好，否则 Web 那一侧会拿到 None
     let (vid_tx, vid_rx) = bounded::<Option<(u32, u32)>>(4);
+    let (dev_tx, dev_rx) = bounded::<String>(4);
     // 被控机 agent 会话：token 复用网页 token（同一台机器同一条信任链）
     let agent = crate::agent::AgentHub::new(cfg.web_token.clone(), crate::agent::AGENT_PORT, true);
     let hub = Arc::new(Hub {
@@ -1003,6 +1041,8 @@ pub fn run_core() -> Result<()> {
         last_size: Mutex::new(None),
         rec_tx: rec_tx.clone(),
         vid_tx: Mutex::new(Some(vid_tx)),
+        dev_tx: Mutex::new(Some(dev_tx)),
+        video_dev: Arc::clone(&video_dev),
         agent: Arc::clone(&agent),
     });
     agent.start();
@@ -1030,6 +1070,7 @@ pub fn run_core() -> Result<()> {
     if video_link.is_some() {
         let hub = Arc::clone(&hub);
         let cfg0 = cfg.clone();
+        let vdev = Arc::clone(&video_dev);
         thread::Builder::new()
             .name("kvm-bus-frames".into())
             .spawn(move || {
@@ -1050,7 +1091,23 @@ pub fn run_core() -> Result<()> {
                         }
                         let mut cfg = cfg0.clone();
                         cfg.cam_res = want.map(|(w, h)| format!("{w}x{h}"));
-                        link = start_camera(&cfg, Arc::new(|| {}));
+                        link = start_camera(&cfg, Arc::new(|| {}), Some(&vdev));
+                        if let Ok(mut g) = hub.video.lock() {
+                            *g = link.as_ref().map(|l| Arc::clone(&l.shared));
+                        }
+                        last_seq = 0;
+                        continue;
+                    }
+                    // 换采集设备：同样是"先放掉旧链路再重开"，否则相机被自己占着
+                    if let Ok(dev) = dev_rx.try_recv() {
+                        log::info!("核心服务：切换采集设备 → {}", if dev.is_empty() { "自动" } else { &dev });
+                        drop(link.take());
+                        if let Ok(mut g) = hub.video.lock() {
+                            *g = None;
+                        }
+                        let mut cfg = cfg0.clone();
+                        cfg.camera = if dev.trim().is_empty() { None } else { Some(dev.trim().to_string()) };
+                        link = start_camera(&cfg, Arc::new(|| {}), Some(&vdev));
                         if let Ok(mut g) = hub.video.lock() {
                             *g = link.as_ref().map(|l| Arc::clone(&l.shared));
                         }
@@ -1350,6 +1407,11 @@ impl BusClient {
 
     pub fn refresh_devices(&self) {
         let _ = self.request(json!({"cmd": "refresh"}));
+    }
+
+    /// 换采集设备：`None`/空串 = 自动（优先疑似采集卡）
+    pub fn set_video_device(&self, name: Option<&str>) -> bool {
+        self.request(json!({"cmd": "video", "device": name.unwrap_or("")}))
     }
 
     pub fn query_switch(&self) {

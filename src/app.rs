@@ -820,8 +820,15 @@ impl App {
             Ok(list) => {
                 self.shared.log(format!("发现 {} 个摄像头", list.len()));
                 self.cameras = list;
-                // 优先选中疑似 UVC 采集卡
-                if let Some(idx) = self.cameras.iter().position(|c| c.likely_uvc) {
+                // 选中顺序：配置里记住的那台 → 疑似 UVC 采集卡 → 保持原索引
+                let want = self.config.camera.clone().unwrap_or_default();
+                if let Some(idx) = self
+                    .cameras
+                    .iter()
+                    .position(|c| !want.is_empty() && c.display().contains(&want))
+                {
+                    self.cam_sel = idx;
+                } else if let Some(idx) = self.cameras.iter().position(|c| c.likely_uvc) {
                     self.cam_sel = idx;
                 }
                 self.cam_sel = self.cam_sel.min(self.cameras.len().saturating_sub(1));
@@ -831,6 +838,53 @@ impl App {
                 self.cameras.clear();
             }
         }
+    }
+
+    /// 把下拉框里选中的采集设备应用下去：写配置 → 让持卡的那一方重开采集。
+    ///
+    /// 为什么要显式"应用"：换设备意味着先把旧相机完全放掉再重新打开，
+    /// 每次点下拉就重开会让画面在这期间闪断，做成按钮更可控。
+    fn apply_camera(&mut self, name: Option<String>) {
+        let picked = match &name {
+            Some(n) if !n.is_empty() => self
+                .cameras
+                .iter()
+                .find(|c| c.display().contains(n) || c.label == *n)
+                .map(|c| (c.label.clone(), c.display())),
+            _ => None,
+        };
+        let (label, shown) = match picked {
+            Some(x) => (Some(x.0), x.1),
+            None => (None, "自动（优先采集卡）".to_string()),
+        };
+        self.config.camera = label.clone();
+        self.save_config();
+        // 让下拉框跟着落到实际选中的那台
+        if let Some(n) = &label {
+            if let Some(idx) = self.cameras.iter().position(|c| c.label == *n) {
+                self.cam_sel = idx;
+            }
+        }
+        let is_bus = self.service.as_ref().map(|s| s.is_bus()).unwrap_or(false);
+        if is_bus {
+            let ok = self
+                .service
+                .as_ref()
+                .map(|s| s.set_video_device(label.as_deref()))
+                .unwrap_or(false);
+            if ok {
+                self.toast(
+                    format!("采集设备 → {shown}（核心服务正在重开设备）"),
+                    pal().accent,
+                );
+            } else {
+                self.toast("换设备命令没发出去，检查核心服务", pal().warn);
+            }
+            return;
+        }
+        // 单机模式：自己重开
+        self.start_video();
+        self.toast(format!("采集设备 → {shown}"), pal().accent);
     }
 
     /// 换采集分辨率：写配置 + 让真正持卡的那一方重开采集。
@@ -4033,24 +4087,48 @@ impl App {
             ui.label(RichText::new(short(&err, 120)).size(11.0).color(pal().bad));
         }
 
-        // 摄像头选择原来只在旧顶栏里，顶栏统一后挪到这里（换采集源属于"设置"，不是高频操作）
+        // 采集设备：换采集源属于"设置"，不是高频操作。
+        // ★ = 疑似采集卡（MS2131/HDMI 采集），选完点「应用」才会真的切过去。
         ui.horizontal(|ui| {
-            ui.label(RichText::new("摄像头").size(11.0).color(pal().dim));
+            ui.label(RichText::new("采集设备").size(11.0).color(pal().dim));
             let cam_text = self
                 .cameras
                 .get(self.cam_sel)
                 .map(|c| c.display())
-                .unwrap_or_else(|| "未找到摄像头".into());
+                .unwrap_or_else(|| "未找到设备".into());
             let cam_short =
-                short(cam_text.split('（').next().unwrap_or(&cam_text).trim(), 22);
+                short(cam_text.split('（').next().unwrap_or(&cam_text).trim(), 20);
+            let mut changed = false;
             egui::ComboBox::from_id_salt("camera-side")
                 .selected_text(RichText::new(cam_short).size(11.5))
-                .width(160.0)
+                .width(190.0)
                 .show_ui(ui, |ui| {
                     for (i, cam) in self.cameras.iter().enumerate() {
-                        ui.selectable_value(&mut self.cam_sel, i, cam.display());
+                        if ui
+                            .selectable_value(&mut self.cam_sel, i, cam.display())
+                            .clicked()
+                        {
+                            changed = true;
+                        }
                     }
                 });
+            let picked = changed
+                .then(|| self.cameras.get(self.cam_sel).map(|c| c.display()))
+                .flatten();
+            if ui
+                .small_button("应用")
+                .on_hover_text("切到这台设备（会先放掉旧相机再重开，画面短暂闪断）")
+                .clicked()
+            {
+                self.apply_camera(picked.clone());
+            }
+            if ui
+                .small_button("自动")
+                .on_hover_text("不记设备，每次启动自动挑采集卡（优先 MS2131/HDMI 采集）")
+                .clicked()
+            {
+                self.apply_camera(None);
+            }
             if ui.small_button("刷新").clicked() {
                 self.refresh_cameras();
             }
@@ -4062,6 +4140,11 @@ impl App {
                 self.start_video();
             }
         });
+        let cur = match self.config.camera.as_deref().filter(|s| !s.is_empty()) {
+            Some(n) => format!("当前：{n}"),
+            None => "当前：自动（优先采集卡）".to_string(),
+        };
+        ui.label(RichText::new(cur).size(10.5).color(pal().dim));
 
         Self::section(ui, "截图与录制");
         ui.horizontal(|ui| {
