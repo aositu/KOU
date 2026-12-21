@@ -223,9 +223,244 @@ pub fn char_usage(ch: char) -> Option<(u8, bool)> {
     })
 }
 
+/// 主键名字（小写）→ HID 键码。快捷库的手输表达式用得上。
+fn hid_by_name(name: &str) -> Option<u8> {
+    let n = name.trim().to_ascii_lowercase();
+    let named = match n.as_str() {
+        "esc" | "escape" => 0x29,
+        "tab" => 0x2B,
+        "enter" | "return" => 0x28,
+        "space" => 0x2C,
+        "backspace" | "bksp" => 0x2A,
+        "delete" | "del" => 0x4C,
+        "insert" | "ins" => 0x49,
+        "home" => 0x4A,
+        "end" => 0x4D,
+        "pageup" | "pgup" => 0x4B,
+        "pagedown" | "pgdn" => 0x4E,
+        "up" | "arrowup" => 0x52,
+        "down" | "arrowdown" => 0x51,
+        "left" | "arrowleft" => 0x50,
+        "right" | "arrowright" => 0x4F,
+        "printscreen" | "prtsc" | "prtscr" => 0x46,
+        "capslock" | "caps" => 0x39,
+        "numlock" | "num" => 0x53,
+        "scrolllock" | "scroll" | "scrl" => 0x47,
+        "pause" => 0x48,
+        "menu" | "apps" => 0x65,
+        "minus" | "-" => 0x2D,
+        "equal" | "=" => 0x2E,
+        "comma" | "," => 0x36,
+        "period" | "." => 0x37,
+        "slash" | "/" => 0x38,
+        "semicolon" | ";" => 0x33,
+        "quote" | "'" => 0x34,
+        "backslash" | "\\" => 0x31,
+        "bracketleft" | "[" => 0x2F,
+        "bracketright" | "]" => 0x30,
+        "backquote" | "`" => 0x35,
+        _ => 0,
+    };
+    if named != 0 {
+        return Some(named);
+    }
+    if let Some(rest) = n.strip_prefix('f') {
+        if let Ok(num) = rest.parse::<u8>() {
+            if (1..=12).contains(&num) {
+                return Some(0x3A + num - 1);
+            }
+        }
+    }
+    let mut chars = n.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    match c {
+        'a'..='z' => Some(0x04 + (c as u8 - b'a')),
+        '1'..='9' => Some(0x1E + (c as u8 - b'1')),
+        '0' => Some(0x27),
+        _ => None,
+    }
+}
+
+/// 解析 `"ctrl+shift+esc"` / `"win+r"` / `"ctrl+alt+del"` 这种组合键表达式。
+///
+/// 返回 `(修饰位, HID 键码)`。只取一个主键（HID 键码槽有 6 个，但快捷库
+/// 目前只用来触发系统快捷键，一个就够）；主键缺失或写错返回 `None`。
+pub fn parse_combo(expr: &str) -> Option<(u8, u8)> {
+    let mut mods = 0u8;
+    let mut key: Option<u8> = None;
+    for part in expr.split('+') {
+        let p = part.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        let bit = match p.as_str() {
+            "ctrl" | "control" | "ctl" => Some(MOD_LCTRL),
+            "alt" => Some(MOD_LALT),
+            "shift" => Some(MOD_LSHIFT),
+            "win" | "cmd" | "super" | "meta" | "gui" => Some(MOD_LGUI),
+            _ => None,
+        };
+        match bit {
+            Some(b) => mods |= b,
+            // 逗号分隔别名："ctrl,shift,esc" 也认
+            None => match hid_by_name(&p) {
+                Some(k) => key = Some(k),
+                None => {
+                    for sub in p.split(',') {
+                        if let Some(b) = match sub.trim() {
+                            "ctrl" | "control" | "ctl" => Some(MOD_LCTRL),
+                            "alt" => Some(MOD_LALT),
+                            "shift" => Some(MOD_LSHIFT),
+                            "win" | "cmd" | "super" | "meta" | "gui" => Some(MOD_LGUI),
+                            _ => None,
+                        } {
+                            mods |= b;
+                        } else if let Some(k) = hid_by_name(sub) {
+                            key = Some(k);
+                        }
+                    }
+                }
+            },
+        }
+    }
+    key.map(|k| (mods, k))
+}
+
+/// 反向：`(修饰位, HID 键码)` → 给人看的组合键名（`Ctrl+Alt+Del`）。
+pub fn combo_label(mods: u8, key: u8) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if mods & MOD_LCTRL != 0 {
+        parts.push("Ctrl");
+    }
+    if mods & MOD_LALT != 0 {
+        parts.push("Alt");
+    }
+    if mods & MOD_LSHIFT != 0 {
+        parts.push("Shift");
+    }
+    if mods & MOD_LGUI != 0 {
+        parts.push("Win");
+    }
+    let name = match key {
+        0x28 => "Enter",
+        0x29 => "Esc",
+        0x2A => "Backspace",
+        0x2B => "Tab",
+        0x2C => "Space",
+        0x39 => "CapsLock",
+        0x46 => "PrtSc",
+        0x47 => "ScrollLock",
+        0x49 => "Insert",
+        0x4A => "Home",
+        0x4B => "PgUp",
+        0x4C => "Del",
+        0x4D => "End",
+        0x4E => "PgDn",
+        0x4F => "Right",
+        0x50 => "Left",
+        0x51 => "Down",
+        0x52 => "Up",
+        0x53 => "NumLock",
+        0x04..=0x1D => {
+            parts.push(match key {
+                0x04 => "A",
+                0x05 => "B",
+                0x06 => "C",
+                0x07 => "D",
+                0x08 => "E",
+                0x09 => "F",
+                0x0A => "G",
+                0x0B => "H",
+                0x0C => "I",
+                0x0D => "J",
+                0x0E => "K",
+                0x0F => "L",
+                0x10 => "M",
+                0x11 => "N",
+                0x12 => "O",
+                0x13 => "P",
+                0x14 => "Q",
+                0x15 => "R",
+                0x16 => "S",
+                0x17 => "T",
+                0x18 => "U",
+                0x19 => "V",
+                0x1A => "W",
+                0x1B => "X",
+                0x1C => "Y",
+                _ => "Z",
+            });
+            return parts.join("+");
+        }
+        0x1E..=0x27 => {
+            parts.push(match key {
+                0x1E => "1",
+                0x1F => "2",
+                0x20 => "3",
+                0x21 => "4",
+                0x22 => "5",
+                0x23 => "6",
+                0x24 => "7",
+                0x25 => "8",
+                0x26 => "9",
+                _ => "0",
+            });
+            return parts.join("+");
+        }
+        0x3A..=0x45 => {
+            parts.push(match key {
+                0x3A => "F1",
+                0x3B => "F2",
+                0x3C => "F3",
+                0x3D => "F4",
+                0x3E => "F5",
+                0x3F => "F6",
+                0x40 => "F7",
+                0x41 => "F8",
+                0x42 => "F9",
+                0x43 => "F10",
+                0x44 => "F11",
+                _ => "F12",
+            });
+            return parts.join("+");
+        }
+        _ => return format!("{}+0x{key:02X}", parts.join("+")),
+    };
+    parts.push(name);
+    parts.join("+")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 组合键表达式解析() {
+        assert_eq!(parse_combo("ctrl+shift+esc"), Some((MOD_LCTRL | MOD_LSHIFT, 0x29)));
+        assert_eq!(parse_combo("Win+R"), Some((MOD_LGUI, 0x15)));
+        assert_eq!(parse_combo("ctrl + alt + del"), Some((MOD_LCTRL | MOD_LALT, 0x4C)));
+        assert_eq!(parse_combo("ctrl,shift,f5"), Some((MOD_LCTRL | MOD_LSHIFT, 0x3E)));
+        assert_eq!(parse_combo("esc"), Some((0, 0x29)));
+        assert_eq!(parse_combo("ctrl+"), None);
+        assert_eq!(parse_combo("ctrl+nonsense"), None);
+    }
+
+    #[test]
+    fn 组合键名字往返一致() {
+        let cases = [
+            (MOD_LCTRL | MOD_LSHIFT, 0x29u8),
+            (MOD_LGUI, 0x15),
+            (MOD_LCTRL | MOD_LALT, 0x4C),
+            (0, 0x3A),
+        ];
+        for (mods, key) in cases {
+            let label = combo_label(mods, key);
+            assert_eq!(parse_combo(&label), Some((mods, key)), "label={label}");
+        }
+    }
 
     #[test]
     fn 修饰键走修饰位不走键码槽() {

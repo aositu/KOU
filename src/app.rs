@@ -290,6 +290,9 @@ pub struct App {
 
     // —— 界面 ——
     clipboard: String,
+    /// 快捷键库编辑器：名称 / 组合键表达式草稿。
+    sc_name: String,
+    sc_combo: String,
     // —— 被控机能力面板（B 档） ——
     show_chat: bool,
     show_term: bool,
@@ -442,6 +445,8 @@ impl App {
             next_audio_try: None,
             last_rec_state: String::new(),
             clipboard: String::new(),
+            sc_name: String::new(),
+            sc_combo: String::new(),
             show_chat: false,
             show_term: false,
             show_files: start_files,
@@ -1370,6 +1375,85 @@ impl App {
 
     fn tap_hid(&mut self, hid: u8, modifiers: u8) {
         self.tap_hid_held(hid, modifiers);
+    }
+
+    /// 把被控机的 Num / Caps / Scroll 全部切到「关」。
+    ///
+    /// 这就是「同步指示器」里唯一能硬验收的一半：粘贴或打字大小写不对，
+    /// 基本都是被控机 Caps 开着而操作者以为关着。点一次后读回来的 LED
+    /// 全灭，后续输入的大小写就回到直觉状态。读的是 0x03 回报的真实 LED
+    /// （那几个位实测准确），不是猜的。
+    pub fn sync_locks(&mut self) {
+        if !self.connected() {
+            self.toast("还没连上被控机", pal().warn);
+            return;
+        }
+        let Some(status) = self.shared.status() else {
+            self.toast("还没读到被控机键盘状态，过一秒再点", pal().warn);
+            if let Some(bus) = self.service.as_ref().and_then(|s| s.bus()).cloned() {
+                bus.request_status();
+            }
+            return;
+        };
+        let mut keys: Vec<u8> = Vec::new();
+        if status.num_lock() {
+            keys.push(0x53); // NumLock
+        }
+        if status.caps_lock() {
+            keys.push(0x39); // CapsLock
+        }
+        if status.scroll_lock() {
+            keys.push(0x47); // ScrollLock
+        }
+        if keys.is_empty() {
+            self.toast("被控机锁定键已经全是关的", pal().dim);
+            return;
+        }
+        let Some(service) = &self.service else { return };
+        let tx = service.packet_tx();
+        let hold = self.key_hold_ms.clamp(5, 300) as u64;
+        let n = keys.len();
+        let bus = service.bus().cloned();
+        let shared = Arc::clone(&self.shared);
+        std::thread::spawn(move || {
+            for k in keys {
+                let _ = tx.send_timeout(keyboard_packet(0, &[k]), Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(hold));
+                let _ = tx.send_timeout(keyboard_packet(0, &[]), Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            shared.log(format!("已同步锁定键：切换 {n} 个"));
+            // 给 LED 一点时间更新，再问一次真实状态
+            std::thread::sleep(Duration::from_millis(180));
+            if let Some(bus) = bus {
+                bus.request_status();
+            }
+        });
+        self.toast(
+            format!("已切换 {n} 个锁定键，LED 会在半秒内刷新"),
+            pal().accent,
+        );
+    }
+
+    /// 发一条快捷库组合键：修饰位与主键一起按下，按住 `key_hold_ms` 后全松。
+    pub fn send_shortcut(&mut self, sc: &crate::config::Shortcut) {
+        if !self.connected() {
+            self.toast("还没连上被控机", pal().warn);
+            return;
+        }
+        let Some(service) = &self.service else { return };
+        let tx = service.packet_tx();
+        let hold = self.key_hold_ms.clamp(5, 300) as u64;
+        let mods = sc.mods;
+        let keys = sc.keys.clone();
+        let name = sc.name.clone();
+        let shared = Arc::clone(&self.shared);
+        std::thread::spawn(move || {
+            let _ = tx.send_timeout(keyboard_packet(mods, &keys), Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(hold));
+            let _ = tx.send_timeout(keyboard_packet(0, &[]), Duration::from_millis(200));
+            shared.log(format!("已发送快捷键「{name}」"));
+        });
     }
 
     /// 被控机 agent 是否在线（在线就能走 Unicode 直输 / 文件 / 终端 / 体检）。
@@ -4197,6 +4281,39 @@ impl App {
         );
 
         Self::section(ui, "软键盘");
+        // 被控机真实 LED（0x03 回报，NUM/CAPS/SCRL 这三位实测准）+ 一键全关
+        let leds = self.shared.status();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("被控机锁定键").size(10.5).color(pal().dim));
+            match &leds {
+                Some(st) => {
+                    Self::status_badge(ui, "NUM", st.num_lock());
+                    Self::status_badge(ui, "CAPS", st.caps_lock());
+                    Self::status_badge(ui, "SCRL", st.scroll_lock());
+                }
+                None => {
+                    ui.label(RichText::new("— 还没读到").size(11.0).color(pal().dim));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .small_button("刷新")
+                .on_hover_text("向被控机读一次 LED 状态")
+                .clicked()
+            {
+                if let Some(bus) = self.service.as_ref().and_then(|s| s.bus()).cloned() {
+                    bus.request_status();
+                }
+            }
+            if ui
+                .small_button("同步（全关）")
+                .on_hover_text("把被控机的 Num/Caps/Scroll 都切到关；打字大小写不对时点这个")
+                .clicked()
+            {
+                self.sync_locks();
+            }
+        });
         ui.label(RichText::new("修饰键").size(10.0).color(pal().dim));
         ui.label(
             RichText::new("Ctrl/Alt/Shift/Cmd 是开关式，点一下按下，再点一下松开")
@@ -4309,6 +4426,79 @@ impl App {
                 service.send_urgent(keyboard_packet(0, &[]));
             }
         }
+
+        Self::section(ui, "快捷键库");
+        ui.label(
+            RichText::new("点名字直接发给被控机；× 删除。组合键写法：ctrl+alt+del、win+r")
+                .size(10.0)
+                .color(pal().dim),
+        );
+        let sc_items = self.config.shortcuts.clone();
+        let (mut sc_fire, mut sc_remove) = (None, None);
+        for (i, sc) in sc_items.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let btn = egui::Button::new(RichText::new(&sc.name).size(11.5));
+                let w = (ui.available_width() - 26.0).max(40.0);
+                if ui
+                    .add_sized([w, 24.0], btn)
+                    .on_hover_text(format!("发送 {}", sc.combo()))
+                    .clicked()
+                {
+                    sc_fire = Some(i);
+                }
+                if ui.small_button("×").on_hover_text("删除这条").clicked() {
+                    sc_remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = sc_fire {
+            let sc = sc_items[i].clone();
+            self.send_shortcut(&sc);
+        }
+        if let Some(i) = sc_remove {
+            self.config.shortcuts.remove(i);
+            self.save_config();
+        }
+        ui.add_space(2.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.sc_name)
+                .hint_text("名称（可空，空则用组合键名）")
+                .desired_width(f32::INFINITY),
+        );
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 58.0).max(80.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.sc_combo)
+                    .hint_text("ctrl+shift+esc")
+                    .desired_width(w),
+            );
+            if ui.button("添加").clicked() {
+                let expr = self.sc_combo.trim().to_string();
+                if expr.is_empty() {
+                    self.toast("先写一个组合键，比如 ctrl+shift+esc", pal().warn);
+                } else if let Some((mods, key)) = crate::keymap::parse_combo(&expr) {
+                    if self.config.shortcuts.len() >= 40 {
+                        self.toast("快捷库最多 40 条", pal().warn);
+                    } else {
+                        let mut name = self.sc_name.trim().to_string();
+                        if name.is_empty() {
+                            name = crate::keymap::combo_label(mods, key);
+                        }
+                        self.config.shortcuts.push(crate::config::Shortcut {
+                            name: name.clone(),
+                            mods,
+                            keys: vec![key],
+                        });
+                        self.sc_name.clear();
+                        self.sc_combo.clear();
+                        self.save_config();
+                        self.toast(format!("已加入快捷库：{name}"), pal().accent);
+                    }
+                } else {
+                    self.toast(format!("看不懂这个组合键：{expr}"), pal().warn);
+                }
+            }
+        });
 
         Self::section(ui, "鼠标模式");
         ui.horizontal(|ui| {

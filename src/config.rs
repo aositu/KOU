@@ -91,6 +91,49 @@ pub struct Config {
     pub theme: String,
     /// 会话笔记。
     pub notes: String,
+    /// 快捷键库：命名保存的组合键，侧栏一点就发。
+    #[serde(default = "default_shortcuts")]
+    pub shortcuts: Vec<Shortcut>,
+}
+
+/// 一条自定义组合键。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Shortcut {
+    /// 显示名（如「任务管理器」）。
+    pub name: String,
+    /// 修饰位，见 `protocol::MOD_*`。
+    #[serde(default)]
+    pub mods: u8,
+    /// 主键 HID 键码（0x04..=0xE7），当前只用一个。
+    #[serde(default)]
+    pub keys: Vec<u8>,
+}
+
+impl Shortcut {
+    /// 列表里显示的完整组合（名字 + 组合键）。
+    pub fn combo(&self) -> String {
+        let key = self.keys.first().copied().unwrap_or(0);
+        crate::keymap::combo_label(self.mods, key)
+    }
+}
+
+/// 出厂预设：日常最常用、原来散在菜单里的那几个。
+pub fn default_shortcuts() -> Vec<Shortcut> {
+    let mk = |name: &str, mods: u8, key: u8| Shortcut {
+        name: name.into(),
+        mods,
+        keys: vec![key],
+    };
+    use crate::protocol::{MOD_LALT, MOD_LCTRL, MOD_LGUI, MOD_LSHIFT};
+    vec![
+        mk("任务管理器", MOD_LCTRL | MOD_LSHIFT, 0x29), // Ctrl+Shift+Esc
+        mk("运行", MOD_LGUI, 0x15),                     // Win+R
+        mk("资源管理器", MOD_LGUI, 0x08),                // Win+E
+        mk("切换窗口", MOD_LALT, 0x2B),                  // Alt+Tab
+        mk("安全选项", MOD_LCTRL | MOD_LALT, 0x4C),      // Ctrl+Alt+Del
+        mk("锁屏", MOD_LGUI, 0x0F),                      // Win+L
+        mk("任务视图", MOD_LGUI, 0x2B),                  // Win+Tab
+    ]
 }
 
 fn home() -> PathBuf {
@@ -138,6 +181,7 @@ impl Default for Config {
             ui_mode: "sidebar".into(),
             theme: "auto".into(),
             notes: String::new(),
+            shortcuts: default_shortcuts(),
         }
     }
 }
@@ -282,6 +326,17 @@ impl Config {
         if self.web_allow_lan && self.web_token.is_empty() {
             self.web_token = gen_token();
         }
+        // 快捷库：手改配置可能塞进几百条或非法键码，这里收一轮
+        self.shortcuts.truncate(40);
+        for sc in &mut self.shortcuts {
+            sc.name = sc.name.trim().to_string();
+            if sc.name.chars().count() > 24 {
+                sc.name = sc.name.chars().take(24).collect();
+            }
+            sc.keys.retain(|k| *k != 0);
+            sc.keys.truncate(6);
+        }
+        self.shortcuts.retain(|sc| !sc.keys.is_empty());
         self
     }
 
