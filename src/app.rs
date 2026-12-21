@@ -1729,6 +1729,18 @@ impl App {
             self.sync_fullscreen(real_fs);
         }
         self.text_focus = false;
+        // Esc：退出相对模式。
+        // 以前写在 side_panel() 末尾，侧栏一关就永远执行不到，表现为"指针锁死退不出来"。
+        // 放到主流程，跟侧栏是否显示无关。
+        if self.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.rel_mode {
+                self.exit_relative();
+                let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
+                let _ = window.set_cursor_visible(true);
+            }
+            // 沉浸模式不拦 Esc：Esc 是很常用的"关掉被控机上的对话框"，抢过来退沉浸
+            // 会让用户在远程那头按 Esc 时莫名其妙掉出沉浸。退出只留 ⌘⇧I 和菜单栏「视图」。
+        }
         // 记下指针位置：滚轮要先判断"指针在画面里还是在侧栏上"
         self.pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
         // 全屏时顶栏默认让位给画面：鼠标移到屏幕顶部边缘才以浮层浮出来，
@@ -5081,6 +5093,7 @@ impl App {
             ("Cmd+Shift+S", "截图"),
             ("Cmd+Shift+R", "开始 / 停止录制"),
             ("Cmd+Shift+F", "全屏切换"),
+            ("Cmd+Shift+I", "进入 / 退出沉浸模式（也可以走菜单栏「视图」）"),
             ("Cmd+Shift+L", "显示 / 隐藏日志"),
             ("Cmd+Shift+B", "显示 / 隐藏侧栏"),
             ("Cmd+Shift+T", "全屏时顶栏常显 / 自动隐藏"),
@@ -5092,15 +5105,6 @@ impl App {
                     ui.label(RichText::new(what).size(10.5).color(pal().dim));
                 });
             });
-        }
-        // 沉浸模式下 Esc 直接退：比记快捷键更顺手（提示条上也写它）
-        if self.ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.immersive {
-            self.toggle_immersive(window);
-        }
-        if self.ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.rel_mode {
-            self.exit_relative();
-            let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
-            let _ = window.set_cursor_visible(true);
         }
     }
 
@@ -5303,7 +5307,7 @@ impl App {
                     } else {
                         "Ctrl+Shift+I"
                     };
-                    let text = format!("沉浸模式 · 按 {key} 或 Esc 退出");
+                    let text = format!("沉浸模式 · 按 {key} 退出，或菜单栏「视图 → 沉浸模式」");
                     let galley = ui.painter().layout_no_wrap(
                         text,
                         egui::FontId::proportional(14.5),
