@@ -899,28 +899,55 @@ fn encode_jpeg(frame: &Frame, quality: u8) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 起采集卡：配置里指定的那台优先，否则第一台。
+/// 起采集卡：配置里指定的那台优先，其次疑似 UVC 采集卡，最后才退到任何一台。
+///
+/// 以前的写法是「配置没指定就取第一台」，而 macOS 枚举摄像头时第一台几乎总是
+/// MacBook 内置相机 —— 于是核心服务抓了一路笔记本摄像头当被控机画面，看起来
+/// 就是「采集不到画面」。这里按优先级排好序再逐台尝试打开。
 fn start_camera(cfg: &Config, notify: Notify) -> Option<VideoLink> {
     let cams = video::list_cameras().ok()?;
     if cams.is_empty() {
+        log::warn!("核心服务：系统里没有枚举到任何摄像头/采集卡");
         return None;
     }
-    let entry = cams
-        .iter()
-        .find(|c| match cfg.camera.as_deref() {
-            Some(name) if !name.is_empty() => c.display().contains(name),
-            _ => true,
-        })
-        .or_else(|| cams.first())?
-        .clone();
-    let want = cfg.cam_res.as_deref().and_then(video::parse_size);
-    match VideoLink::start(entry, notify, want) {
-        Ok(link) => Some(link),
-        Err(e) => {
-            log::warn!("核心服务启动采集失败：{e:#}");
-            None
+    let mut order: Vec<video::CameraEntry> = Vec::new();
+    let mut push = |c: &video::CameraEntry| {
+        if !order.iter().any(|x| x.display() == c.display()) {
+            order.push(c.clone());
+        }
+    };
+    // ① 配置里点名的
+    if let Some(name) = cfg.camera.as_deref().filter(|n| !n.is_empty()) {
+        match cams.iter().find(|c| c.display().contains(name)) {
+            Some(c) => push(c),
+            None => log::warn!("核心服务：配置里的采集设备「{name}」不在了，改用自动挑选"),
         }
     }
+    // ② 疑似 UVC 采集卡（MS2131 / HDMI 采集等）
+    for c in cams.iter().filter(|c| c.likely_uvc) {
+        push(c);
+    }
+    // ③ 剩下的兜底
+    for c in &cams {
+        push(c);
+    }
+    let want = cfg.cam_res.as_deref().and_then(video::parse_size);
+    for (i, entry) in order.iter().enumerate() {
+        match VideoLink::start(entry.clone(), Arc::clone(&notify), want.clone()) {
+            Ok(link) => {
+                log::info!(
+                    "采集设备：{}（候选 {} 台，用的第 {} 台）",
+                    entry.display(),
+                    order.len(),
+                    i + 1
+                );
+                return Some(link);
+            }
+            Err(e) => log::warn!("打开 {} 失败：{e:#}", entry.display()),
+        }
+    }
+    log::warn!("核心服务启动采集失败：所有候选设备都打不开");
+    None
 }
 
 /// 跑核心服务：独占硬件 + 监听 socket，直到进程被杀。
