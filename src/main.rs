@@ -1032,6 +1032,13 @@ impl KvmApp {
                     }
                     return true;
                 }
+                // ⌘⇧V：把本机剪贴板直接发到被控机（空编辑框时自动读系统剪贴板）
+                KeyCode::KeyV => {
+                    if let Some(app) = self.app.as_mut() {
+                        app.paste();
+                    }
+                    return true;
+                }
                 _ => {}
             }
         }

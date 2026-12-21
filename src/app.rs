@@ -1739,22 +1739,87 @@ impl App {
         }
     }
 
-    fn paste(&mut self) {
+    /// 「发送剪贴板」：永远以**此刻系统剪贴板**为准（⌘⇧V / 顶栏菜单）。
+    ///
+    /// 以前的实现发的是侧栏编辑框里的缓存：编辑框空着就静默发 0 个字；
+    /// 编辑框里留着上次的内容就重复发旧内容。用户看到的现象就是
+    /// 「剪贴板功能没用」，所以默认语义必须改成读真实系统剪贴板。
+    pub fn paste(&mut self) {
         if !self.connected() {
+            self.toast("还没连上被控机", pal().warn);
             return;
         }
-        // 含中文/emoji 且有 agent 直连：走 Unicode 直输，不再被 HID 键码限制
-        let clip_text = self.clipboard.clone();
-        if Self::needs_unicode(&clip_text) && self.agent_online() {
-            if let Some(service) = &self.service {
-                service.agent_more(serde_json::json!({
-                    "cmd": "agent", "action": "type", "text": clip_text
-                }));
+        match Self::system_clipboard_read() {
+            Some(t) if !t.trim().is_empty() => {
+                self.clipboard = t.clone();
+                self.dispatch_text(t);
             }
-            self.toast(
-                format!("已走 Unicode 直输（{} 字，不需要被控机输入法）", clip_text.chars().count()),
-                pal().accent,
-            );
+            Some(_) => {
+                self.toast("本机剪贴板是空的：先复制点东西", pal().warn);
+                log::info!("剪贴板：本机剪贴板为空，未发送");
+            }
+            None => {
+                self.toast("读不到系统剪贴板（pbpaste 不可用）", pal().bad);
+                log::info!("剪贴板：pbpaste 读取失败");
+            }
+        }
+    }
+
+    /// 「发送输入框」：把侧栏编辑框里的内容发过去（给手打文本用）。
+    pub fn send_input_text(&mut self) {
+        if !self.connected() {
+            self.toast("还没连上被控机", pal().warn);
+            return;
+        }
+        let text = self.clipboard.clone();
+        if text.trim().is_empty() {
+            self.toast("输入框是空的", pal().warn);
+            return;
+        }
+        self.dispatch_text(text);
+    }
+
+    /// 真正把一段文本送到被控机：有 agent 走 Unicode 直输，没有就 HID 逐字敲。
+    fn dispatch_text(&mut self, text: String) {
+        // 含中文/emoji 且有 agent 直连：走 Unicode 直输，不再被 HID 键码限制
+        if Self::needs_unicode(&text) {
+            if self.agent_online() {
+                if let Some(service) = &self.service {
+                    service.agent_more(serde_json::json!({
+                        "cmd": "agent", "action": "type", "text": text
+                    }));
+                }
+                self.toast(
+                    format!("已走 Unicode 直输（{} 字，不需要被控机输入法）", text.chars().count()),
+                    pal().accent,
+                );
+                return;
+            }
+            // 没有 agent：HID 只能敲 ASCII，含中文就整段发不了。不要打
+            // 半截（"abc中文"只打出 abc，看着像乱码），整体转存中转页：
+            // 被控机浏览器打开 /clip 点「复制到本机剪贴板」再 Ctrl+V 即可，
+            // 不需要装 agent。
+            let url = self.clip_bridge_url();
+            let token = self.config.web_token.clone();
+            let n = text.chars().count();
+            match crate::netinfo::http_request("POST", &url, &token, Some(&text)) {
+                Ok(_) => {
+                    self.toast(
+                        format!("含中文/emoji，HID 打不出来：已放进中转页（{n} 字），被控机打开 /clip 复制后 Ctrl+V"),
+                        pal().warn,
+                    );
+                    self.shared.log("剪贴板：含非 ASCII，HID 无法直发，已转存中转页");
+                    log::info!("剪贴板：含非 ASCII，HID 无法直发，已转存中转页（{n} 字）");
+                }
+                Err(e) => {
+                    self.toast(
+                        "这段含中文/emoji：没装 agent 时 HID 打不出来，侧栏「剪贴板」可复制 agent 命令",
+                        pal().bad,
+                    );
+                    self.shared.log(format!("剪贴板：含非 ASCII 且中转页写入失败：{e}"));
+                    log::info!("剪贴板：含非 ASCII，未装 kou-agent 且中转页失败，无法发送");
+                }
+            }
             return;
         }
         if self.pasting.swap(true, Ordering::Relaxed) {
@@ -1762,7 +1827,6 @@ impl App {
         }
         let Some(service) = &self.service else { return };
         let tx = service.packet_tx();
-        let text = self.clipboard.clone();
         let flag = Arc::clone(&self.pasting);
         let shared = Arc::clone(&self.shared);
         let hold = self.key_hold_ms.clamp(5, 300) as u64;
@@ -2326,12 +2390,19 @@ impl App {
     fn menu_clip(&mut self, ui: &mut egui::Ui) {
         if ui.button("读本机剪贴板").clicked() {
             if let Some(t) = crate::clipboard::read() {
-                self.clipboard = t;
+                if t.trim().is_empty() {
+                    self.toast("本机剪贴板是空的", pal().warn);
+                } else {
+                    self.clipboard = t;
+                    self.toast("已读进输入框", pal().dim);
+                }
+            } else {
+                self.toast("读不到系统剪贴板（pbpaste 不可用）", pal().bad);
             }
         }
         if ui
-            .button("发送到被控机")
-            .on_hover_text("有 agent 就 Unicode 直输（中文/emoji 都行）；没有就退回 HID 逐字打字（仅 ASCII）")
+            .button("发送剪贴板到被控机")
+            .on_hover_text("直接发此刻本机剪贴板；有 agent 就 Unicode 直输（中文/emoji 都行），没有就 HID 逐字打字（仅 ASCII）")
             .clicked()
         {
             self.paste();
@@ -4198,9 +4269,17 @@ impl App {
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
-                    !sending && connected && !self.clipboard.is_empty(),
-                    egui::Button::new(if sending { "发送中…" } else { "发送" }),
+                    !sending && connected,
+                    egui::Button::new(if sending { "发送中…" } else { "发送输入框" }),
                 )
+                .on_hover_text("只发这个编辑框里的文字")
+                .clicked()
+            {
+                self.send_input_text();
+            }
+            if ui
+                .add_enabled(!sending && connected, egui::Button::new("发送本机剪贴板"))
+                .on_hover_text("读系统剪贴板直接发（快捷键 ⌘⇧V）")
                 .clicked()
             {
                 self.paste();
@@ -4922,6 +5001,7 @@ impl App {
             ("Cmd+Shift+L", "显示 / 隐藏日志"),
             ("Cmd+Shift+B", "显示 / 隐藏侧栏"),
             ("Cmd+Shift+T", "全屏时顶栏常显 / 自动隐藏"),
+            ("Cmd+Shift+V", "发送本机剪贴板到被控机"),
             ("Esc", "退出相对模式"),
         ] {
             ui.horizontal(|ui| {
