@@ -292,6 +292,8 @@ pub struct App {
     clipboard: String,
     /// 上一次「从被控机取回」拿到的文本：用来判断中转槽到底有没有更新过。
     last_pull: Option<String>,
+    /// 切过 U 盘口之后，等固件动作完再回读一次状态。
+    switch_after: Option<Instant>,
     /// 快捷键库编辑器：名称 / 组合键表达式草稿。
     sc_name: String,
     sc_combo: String,
@@ -448,6 +450,7 @@ impl App {
             last_rec_state: String::new(),
             clipboard: String::new(),
             last_pull: None,
+            switch_after: None,
             sc_name: String::new(),
             sc_combo: String::new(),
             show_chat: false,
@@ -1891,6 +1894,8 @@ impl App {
             self.sync_fullscreen(real_fs);
         }
         self.text_focus = false;
+        // 切换过 U 盘口的话，半秒后回读一次状态
+        self.poll_switch_check();
         // Esc：退出相对模式。
         // 以前写在 side_panel() 末尾，侧栏一关就永远执行不到，表现为"指针锁死退不出来"。
         // 放到主流程，跟侧栏是否显示无关。
@@ -2448,15 +2453,92 @@ impl App {
         );
     }
 
-    /// USB 切换入口已从界面撤掉：实测这台卡对 0x6F 无响应（见 side_panel 里的说明）。
-    /// 报文构造留在 protocol.rs（switch_packet / parse_switch），固件补上后可以直接恢复 UI。
-    #[allow(dead_code)]
+    /// 卡上那个「设备口」（U 盘口）：固件 0x6F 用 CH442E 把它在控制端/被控端之间切换。
+    ///
+    /// 以前这个入口被撤掉，理由是「发了 0x6F 之后鼠标照样能动」——那个判断本身错了：
+    /// 0x6F 管的是第三口，跟键鼠那一路（USB2 HID）没有关系。实测查状态能读到
+    /// power/dir/enabled，说明固件认这条命令。
     fn menu_usb(&mut self, ui: &mut egui::Ui) {
-        let _ = ui;
+        ui.label(RichText::new("U 盘口（卡上的设备口）").size(10.5).color(pal().dim));
+        let sw = self.shared.switch();
+        let (txt, col) = match sw {
+            Some(s) if !s.power => ("断开（悬空，不给电）".to_string(), pal().warn),
+            Some(s) if s.direction_target => (
+                if s.enabled { "接在被控机".to_string() } else { "接在被控机（未使能）".to_string() },
+                pal().accent,
+            ),
+            Some(s) => (
+                if s.enabled { "接在本机（这台电脑）".to_string() } else { "接在本机（未使能）".to_string() },
+                pal().accent,
+            ),
+            None => ("还没读到状态".to_string(), pal().dim),
+        };
+        ui.label(RichText::new(txt).size(11.5).color(col));
+        if ui
+            .button("切到本机")
+            .on_hover_text("把卡上的 U 盘/设备接到这台电脑；拷完文件再切给被控机")
+            .clicked()
+        {
+            self.set_usb_switch(SWITCH_MASTER);
+        }
+        if ui
+            .button("切到被控机")
+            .on_hover_text("把卡上的 U 盘/设备接到被控机，它那边会弹出盘符")
+            .clicked()
+        {
+            self.set_usb_switch(SWITCH_TARGET);
+        }
+        if ui
+            .button("断开（悬空）")
+            .on_hover_text("两边都不接，也不供电")
+            .clicked()
+        {
+            self.set_usb_switch(SWITCH_FLOAT);
+        }
+        if ui.button("读当前状态").clicked() {
+            if let Some(svc) = &self.service {
+                svc.query_switch();
+            }
+        }
+        ui.label(
+            RichText::new("验收方法：看 U 盘出现在哪台机器上，不看鼠标")
+                .size(10.0)
+                .color(pal().dim),
+        );
+        ui.separator();
+    }
+
+    fn set_usb_switch(&mut self, sub: u8) {
+        let Some(svc) = &self.service else {
+            self.toast("还没连上卡", pal().warn);
+            return;
+        };
+        svc.send_urgent(switch_packet(sub));
+        self.switch_after = Some(Instant::now());
+        let what = match sub {
+            SWITCH_MASTER => "切到本机",
+            SWITCH_TARGET => "切到被控机",
+            SWITCH_FLOAT => "断开（悬空）",
+            _ => "切换",
+        };
+        self.toast(format!("U 盘口：{what}"), pal().accent);
+    }
+
+    /// 切换后延迟回读状态（固件要几十毫秒才动作完）。
+    fn poll_switch_check(&mut self) {
+        let Some(t) = self.switch_after else { return };
+        if t.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.switch_after = None;
+        if let Some(svc) = &self.service {
+            svc.query_switch();
+        }
     }
 
     /// 「被控机」下拉：信息 / 阻止输入 / 聊天 / 终端 / 文件
     fn menu_target(&mut self, ui: &mut egui::Ui) {
+        self.menu_usb(ui);
         let ag = self.shared.agent_info();
         let peers = ag.as_ref().map(|a| a.peers.len()).unwrap_or(0);
         let ready = peers > 0;
