@@ -805,10 +805,14 @@ const CLIP_PAGE: &str = r##"<!doctype html>
          font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
   .bar { display:flex; align-items:center; gap:10px; padding:10px 14px;
          background:#171a1f; border-bottom:1px solid #2b313a; }
+  .dot { width:9px; height:9px; border-radius:50%; background:#5a636e; flex:none; }
+  .dot.on { background:#4cc2a0; box-shadow:0 0 0 3px rgba(76,194,160,.18); }
   .wrap { padding:14px; display:flex; flex-direction:column; gap:10px; }
   textarea { width:100%; min-height:38vh; box-sizing:border-box; resize:vertical;
              background:#0b0d10; color:#dde3ea; border:1px solid #2b313a; border-radius:8px;
-             padding:10px; font:13px/1.5 ui-monospace,Menlo,Consolas,monospace; }
+             padding:10px; font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;
+             transition:border-color .2s, box-shadow .2s; }
+  textarea.fresh { border-color:#4cc2a0; box-shadow:0 0 0 3px rgba(76,194,160,.25); }
   button { background:#1e2228; color:#dde3ea; border:1px solid #2b313a; border-radius:8px;
            padding:7px 14px; font-size:13px; cursor:pointer; }
   button.primary { background:#1d4d3f; border-color:#2f7d64; color:#bfead9; }
@@ -817,46 +821,95 @@ const CLIP_PAGE: &str = r##"<!doctype html>
   .err { color:#e05a5a; }
 </style></head>
 <body>
-<div class="bar"><b>剪贴板中转</b><span class="tip">在被控机上用，主控那边点「取回被控机剪贴板」</span></div>
+<div class="bar"><span class="dot" id="dot"></span><b>剪贴板中转</b>
+  <span class="tip">这页开着就行：主控发来的内容会自动出现在下面并全选，按 Ctrl+C 就能拿走</span></div>
 <div class="wrap">
-  <textarea id="ta" placeholder="在被控机上复制文字，然后粘到这里 → 点「上传给主控」"></textarea>
+  <textarea id="ta" placeholder="主控发来的内容会自动出现在这里；也可以在这里贴文字，然后点「上传给主控」"></textarea>
   <div style="display:flex; gap:8px; flex-wrap:wrap">
     <button class="primary" id="up">上传给主控</button>
     <button id="down">取回主控剪贴板</button>
     <button id="copy">全选并复制</button>
     <span class="tip" id="msg"></span>
   </div>
-  <div class="tip">整条链路：被控机浏览器 → 主控的网页服务缓存 → 主控一键写进系统剪贴板。
-  反向只能靠主控「发送到被控机」（HID 逐字打字，只支持 ASCII）。</div>
+  <div class="tip">主控「发送剪贴板到被控机」遇到中文/emoji 时，会整段放进这里（HID 键盘只能打 ASCII）；
+  这页自动收到并全选，Ctrl+C 后粘到目标窗口即可。反向：贴文字后点「上传给主控」。</div>
 </div>
 <script>
 const token = new URLSearchParams(location.search).get('t') || '';
 const q = p => p + (token ? (p.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(token) : '');
-const ta = document.getElementById('ta'), msg = document.getElementById('msg');
+const ta = document.getElementById('ta'), msg = document.getElementById('msg'), dot = document.getElementById('dot');
 const say = (t, ok) => { msg.textContent = t; msg.className = ok ? 'ok' : 'err'; };
+let last = null;    // 上次见到的中转内容
+let dirty = false;  // 用户正在编辑、有没上传的内容
+ta.addEventListener('input', () => { dirty = true; });
+
+function take(text, fresh) {
+  ta.value = text;
+  ta.focus();
+  ta.select();
+  dot.classList.add('on');
+  if (fresh) {
+    ta.classList.add('fresh');
+    document.title = '【新内容】KOU · 剪贴板中转';
+    setTimeout(() => ta.classList.remove('fresh'), 2200);
+  }
+}
+
+async function poll() {
+  try {
+    const r = await fetch(q('/api/clip'), { cache: 'no-store' });
+    const j = await r.json();
+    const t = j.text || '';
+    if (last === null) {            // 首次只取基线，不当作“新内容”
+      last = t;
+      dot.classList.toggle('on', !!t);
+      if (t && !ta.value && !dirty) {
+        take(t, false);
+        say('已取到中转内容 ' + t.length + ' 字（已全选）', true);
+      }
+      return;
+    }
+    if (t === last) return;
+    last = t;
+    if (!t) { dot.classList.remove('on'); return; }
+    if (dirty) {
+      dot.classList.add('on');
+      say('中转槽有新内容，但你正在编辑，没有覆盖；点「取回主控剪贴板」可替换', false);
+      return;
+    }
+    take(t, true);
+    say('收到主控发来的 ' + t.length + ' 字，已全选 → 按 Ctrl+C', true);
+  } catch (e) { /* 主控服务偶尔不可达，下一轮再试 */ }
+}
+setInterval(poll, 1200);
+poll();
+
 document.getElementById('up').onclick = async () => {
   try {
     const r = await fetch(q('/api/clip'), { method:'POST', headers:{'Content-Type':'text/plain'},
       body: ta.value });
     const j = await r.json();
+    last = ta.value; dirty = false;
     say('已上传 ' + j.chars + ' 个字符', true);
   } catch (e) { say('上传失败：' + e.message, false); }
 };
 document.getElementById('down').onclick = async () => {
   try {
-    const r = await fetch(q('/api/clip'));
+    const r = await fetch(q('/api/clip'), { cache: 'no-store' });
     const j = await r.json();
-    ta.value = j.text || '';
-    say(ta.value ? '已取回 ' + ta.value.length + ' 个字符' : '中转槽是空的（主控还没放东西进来）', !!ta.value);
+    last = j.text || '';
+    if (!last) { say('中转槽是空的（主控还没放东西进来）', false); return; }
+    take(last, false);
+    say('已取回 ' + last.length + ' 个字符（已全选）', true);
   } catch (e) { say('取回失败：' + e.message, false); }
 };
 document.getElementById('copy').onclick = async () => {
-  ta.select();
+  ta.focus(); ta.select();
   try {
     if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(ta.value); }
-    else { document.execCommand('copy'); }
+    else if (!document.execCommand('copy')) { throw new Error('浏览器不让自动复制'); }
     say('已复制到本机剪贴板', true);
-  } catch (e) { say('复制失败：' + e.message, false); }
+  } catch (e) { say('复制失败：' + e.message + '（内容已全选，直接按 Ctrl+C 也行）', false); }
 };
 </script>
 </body></html>"##;

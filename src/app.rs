@@ -1805,7 +1805,7 @@ impl App {
             match crate::netinfo::http_request("POST", &url, &token, Some(&text)) {
                 Ok(_) => {
                     self.toast(
-                        format!("含中文/emoji，HID 打不出来：已放进中转页（{n} 字），被控机打开 /clip 复制后 Ctrl+V"),
+                        format!("含中文/emoji，HID 打不出来：已放进中转页（{n} 字）。被控机开着 /clip 页会自动收到并全选，按 Ctrl+C 即可"),
                         pal().warn,
                     );
                     self.shared.log("剪贴板：含非 ASCII，HID 无法直发，已转存中转页");
