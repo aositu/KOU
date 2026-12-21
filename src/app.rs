@@ -290,6 +290,8 @@ pub struct App {
 
     // —— 界面 ——
     clipboard: String,
+    /// 上一次「从被控机取回」拿到的文本：用来判断中转槽到底有没有更新过。
+    last_pull: Option<String>,
     /// 快捷键库编辑器：名称 / 组合键表达式草稿。
     sc_name: String,
     sc_combo: String,
@@ -445,6 +447,7 @@ impl App {
             next_audio_try: None,
             last_rec_state: String::new(),
             clipboard: String::new(),
+            last_pull: None,
             sc_name: String::new(),
             sc_combo: String::new(),
             show_chat: false,
@@ -1702,9 +1705,22 @@ impl App {
                     return;
                 }
                 let n = text.chars().count();
+                // 槽里还是上次那段：不是“取回失败”，而是被控机那边压根没上传新内容。
+                // 直接写进剪贴板会让用户以为成功了，所以要说清楚。
+                let same = self.last_pull.as_deref() == Some(text.as_str());
+                self.last_pull = Some(text.clone());
+                let head: String = text.chars().take(16).collect();
+                let tail = if n > 16 { "…" } else { "" };
                 if Self::system_clipboard_write(&text) {
                     self.clipboard = text;
-                    self.toast(format!("已取回被控机剪贴板（{n} 字），已写进系统剪贴板"), pal().accent);
+                    if same {
+                        self.toast(
+                            format!("中转槽没更新（还是上次那 {n} 字：「{head}{tail}」），被控机那边还没上传成功"),
+                            pal().warn,
+                        );
+                    } else {
+                        self.toast(format!("已取回被控机上传的 {n} 字：「{head}{tail}」，已写进系统剪贴板"), pal().accent);
+                    }
                 } else {
                     self.clipboard = text;
                     self.toast("已取回内容到输入框，但写系统剪贴板失败", pal().warn);
@@ -2414,6 +2430,17 @@ impl App {
                 .size(11.0)
                 .color(pal().dim),
         );
+        let slot = match &self.last_pull {
+            Some(t) if !t.is_empty() => {
+                let n = t.chars().count();
+                let head: String = t.chars().take(14).collect();
+                let tail = if n > 14 { "…" } else { "" };
+                format!("中转槽（上次取回）{n} 字：「{head}{tail}」")
+            }
+            Some(_) => "中转槽：空".to_string(),
+            None => "中转槽：还没取过（点「从被控机取回」）".to_string(),
+        };
+        ui.label(RichText::new(slot).size(11.0).color(pal().dim));
         ui.label(
             RichText::new("中文/emoji 直发需要被控机装 kou-agent")
                 .size(11.0)
