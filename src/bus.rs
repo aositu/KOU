@@ -315,6 +315,7 @@ fn sync_web(hub: &Hub) {
         Some(hub.record_ctl()),
         hub.vid_tx.lock().ok().and_then(|g| g.clone()),
         Some(Arc::clone(&hub.agent)),
+        hub.video.lock().ok().and_then(|g| g.clone()),
     ) {
         Ok(h) => {
             let url = h.url();

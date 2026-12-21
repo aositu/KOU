@@ -24,11 +24,12 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use serde_json::json;
 
 use crate::usb::{Service, Shared};
+use crate::video::Frame;
 
 /// 网页服务的启动参数。
 pub struct WebOptions {
@@ -112,6 +113,14 @@ impl WebDevice {
         }
     }
 
+    /// 发一条 HID 报文（键鼠回灌）。
+    fn send_packet(&self, packet: [u8; crate::protocol::PACKET_LEN]) -> bool {
+        match self {
+            WebDevice::Core(s) => s.send(packet),
+            WebDevice::Client(s) => s.send(packet),
+        }
+    }
+
     /// 换采集分辨率：基础是"交给真正持卡的那一方"。
     ///
     /// - Core：本进程就是核心服务，直接把命令发给采集监督线程（不能自己开相机，
@@ -140,6 +149,10 @@ struct AppState {
     clip: Arc<Mutex<String>>,
     /// 核心服务内嵌时：换分辨率的入口（采集监督线程的收件箱）。
     vid_tx: Option<crossbeam_channel::Sender<Option<(u32, u32)>>>,
+    /// 核心服务内嵌时：视频共享（网页端取帧用）
+    video: Option<Arc<crate::video::VideoShared>>,
+    /// 最近一帧的 JPEG 缓存：(帧序号, 编码时刻, 数据)，同一帧只压一次
+    jpeg: Arc<Mutex<(u64, Instant, Vec<u8>)>>,
     /// 核心服务内嵌时：被控机 agent 会话（双向剪贴板直通）。
     agent: Option<std::sync::Arc<crate::agent::AgentHub>>,
 }
@@ -154,6 +167,7 @@ pub fn start(
     record: Option<crate::bus::RecordCtl>,
     vid_tx: Option<crossbeam_channel::Sender<Option<(u32, u32)>>>,
     agent: Option<std::sync::Arc<crate::agent::AgentHub>>,
+    video: Option<Arc<crate::video::VideoShared>>,
 ) -> Result<WebHandle> {
     let addr: SocketAddr = format!("{}:{}", opts.host, opts.port)
         .parse()
@@ -171,6 +185,8 @@ pub fn start(
         shared,
         service,
         record,
+        video,
+        jpeg: Arc::new(Mutex::new((u64::MAX, Instant::now(), Vec::new()))),
         token: opts.token.clone(),
         started: Instant::now(),
         last_hit: Arc::clone(&last_hit),
@@ -242,6 +258,8 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/video", get(api_video))
         .route("/api/clip", get(api_clip_get).post(api_clip_post))
         .route("/api/agent", get(api_agent_get).post(api_agent_post))
+        .route("/api/frame", get(api_frame))
+        .route("/api/input", post(api_input))
         .route("/clip", get(clip_page))
         .with_state(state)
 }
@@ -274,6 +292,8 @@ async fn run_standalone(opts: WebOptions) -> Result<()> {
         shared: Arc::clone(&shared),
         service: WebDevice::Client(Arc::clone(&service)),
         record: None,
+        video: None,
+        jpeg: Arc::new(Mutex::new((u64::MAX, Instant::now(), Vec::new()))),
         token: opts.token.clone(),
         started: Instant::now(),
         last_hit: Arc::new(Mutex::new(None)),
@@ -288,6 +308,8 @@ async fn run_standalone(opts: WebOptions) -> Result<()> {
         .route("/api/devices", get(api_devices))
         .route("/api/video", get(api_video))
         .route("/api/clip", get(api_clip_get).post(api_clip_post))
+        .route("/api/frame", get(api_frame))
+        .route("/api/input", post(api_input))
         .route("/clip", get(clip_page))
         .with_state(Arc::clone(&state));
 
@@ -396,6 +418,169 @@ async fn api_video(
         body,
     )
         .into_response()
+}
+
+/// 一帧 JPEG 快照：`/api/frame?w=1280&q=72`。
+///
+/// 网页端用 fetch 循环拉这个接口刷 canvas：局域网一次往返 10~30ms，
+/// 比 MJPEG 长连接更好控制、断线也容易恢复。
+async fn api_frame(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
+    if !authorized(&st, &q, &h) {
+        return deny();
+    }
+    let Some(video) = st.video.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "这个入口没接视频（网页端要由核心服务内嵌启动）",
+        )
+            .into_response();
+    };
+    let Some(frame) = video.latest.lock().ok().and_then(|g| g.clone()) else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let seq = frame.seq;
+    if let Ok(g) = st.jpeg.lock() {
+        if g.0 == seq && !g.2.is_empty() {
+            return jpeg_response(g.2.clone());
+        }
+    }
+    let max_w: usize = q
+        .get("w")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1280)
+        .clamp(320, 3840);
+    let quality: u8 = q
+        .get("q")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(72)
+        .clamp(30, 95);
+    let f = Arc::clone(&frame);
+    let encoded = tokio::task::spawn_blocking(move || encode_frame_jpeg(&f, max_w, quality))
+        .await
+        .ok()
+        .flatten();
+    match encoded {
+        Some(bytes) => {
+            if let Ok(mut g) = st.jpeg.lock() {
+                *g = (seq, Instant::now(), bytes.clone());
+            }
+            jpeg_response(bytes)
+        }
+        None => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "帧编码失败",
+        )
+            .into_response(),
+    }
+}
+
+fn jpeg_response(bytes: Vec<u8>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+/// RGBA 帧 → JPEG（按最大宽度等比缩放，缩放交给 image 的 Triangle 滤波）。
+fn encode_frame_jpeg(frame: &Frame, max_w: usize, quality: u8) -> Option<Vec<u8>> {
+    use image::ExtendedColorType;
+    let (w, h) = (frame.width, frame.height);
+    if w == 0 || h == 0 || frame.rgba.len() < w * h * 4 {
+        eprintln!("帧编码失败：{}x{} len={} 需要 {}", w, h, frame.rgba.len(), w * h * 4);
+        return None;
+    }
+    let need = w * h * 4;
+    if frame.rgba.len() != need {
+        eprintln!("帧尺寸不规整：{}x{} len={} 需要 {}", w, h, frame.rgba.len(), need);
+    }
+    let img = image::RgbaImage::from_raw(w as u32, h as u32, frame.rgba[..need].to_vec())?;
+    let (ow, oh) = if max_w > 0 && w > max_w {
+        let k = max_w as f32 / w as f32;
+        (max_w as u32, ((h as f32 * k).round() as u32).max(2))
+    } else {
+        (w as u32, h as u32)
+    };
+    let scaled;
+    let src: &image::RgbaImage = if (ow, oh) != (w as u32, h as u32) {
+        scaled = image::imageops::resize(&img, ow, oh, image::imageops::FilterType::Nearest);
+        &scaled
+    } else {
+        &img
+    };
+    // JPEG 编码器不收 RGBA，先拍平成 RGB（省一次整图 clone）。
+    let (sw, sh) = (src.width() as usize, src.height() as usize);
+    let raw = src.as_raw();
+    let mut rgb = Vec::with_capacity(sw * sh * 3);
+    for px in raw.chunks_exact(4) {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .encode(
+            &rgb,
+            sw as u32,
+            sh as u32,
+            ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| eprintln!("JPEG 编码出错：{e}"))
+        .ok()?;
+    Some(out)
+}
+
+/// 键鼠回灌：`POST /api/input`。
+///
+/// 鼠标：`{"k":"m","x":0~1,"y":0~1,"b":按钮位,"w":滚轮±1}`
+/// 键盘：`{"k":"k","m":修饰位,"keys":[HID usage,…]}`（按下集合，空数组=全松）
+async fn api_input(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    h: HeaderMap,
+    Json(inp): Json<WebInput>,
+) -> Response {
+    if !authorized(&st, &q, &h) {
+        return deny();
+    }
+    let packet = match inp.k.as_str() {
+        "m" => {
+            let x = (inp.x.clamp(0.0, 1.0) * crate::protocol::ABS_MAX as f32).round() as u16;
+            let y = (inp.y.clamp(0.0, 1.0) * crate::protocol::ABS_MAX as f32).round() as u16;
+            crate::protocol::abs_mouse_packet(inp.b, x, y, inp.w)
+        }
+        "k" => crate::protocol::keyboard_packet(inp.m, &inp.keys),
+        _ => {
+            return (StatusCode::BAD_REQUEST, "k 只能是 m 或 k").into_response();
+        }
+    };
+    let ok = st.service.send_packet(packet);
+    axum::Json(json!({ "ok": ok })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct WebInput {
+    #[serde(default)]
+    k: String,
+    #[serde(default)]
+    x: f32,
+    #[serde(default)]
+    y: f32,
+    #[serde(default)]
+    b: u8,
+    #[serde(default)]
+    w: i8,
+    #[serde(default)]
+    m: u8,
+    #[serde(default)]
+    keys: Vec<u8>,
 }
 
 /// 取中转槽里的剪贴板文本。
@@ -696,8 +881,14 @@ const PAGE: &str = r##"<!doctype html>
   .kv { display:flex; justify-content:space-between; font-size:12px; color:#b9c2cc; }
   .kv b { color:#dde3ea; font-weight:600; }
   .stage { margin:0 14px 14px; border:1px solid #2b313a; border-radius:10px;
-           height:42vh; display:flex; align-items:center; justify-content:center;
+           position:relative; overflow:hidden; height:calc(100vh - 190px); min-height:280px;
+           display:flex; align-items:center; justify-content:center;
            color:#767f8a; background:#0b0d10; }
+  #screen { max-width:100%; max-height:100%; display:block; outline:none;
+            image-rendering:auto; cursor:none; }
+  #stagehint { position:absolute; left:0; right:0; top:50%; transform:translateY(-50%);
+               text-align:center; color:#767f8a; font-size:13px; pointer-events:none; }
+  .kbdwire { color:#5f6772; font-size:11px; margin:0 14px 8px; }
   footer { padding:0 14px 18px; color:#5f6772; font-size:11px; }
   select { background:#1e2228; color:#dde3ea; border:1px solid #2b313a; border-radius:8px;
            padding:4px 8px; font-size:12px; }
@@ -714,6 +905,7 @@ const PAGE: &str = r##"<!doctype html>
   <span class="pill" id="profile">—</span>
   <span class="pill" id="ver">v—</span>
   <span class="pill" id="sent">发包 —</span>
+  <span class="pill" id="fps">画面 —</span>
   <select id="res" title="采集分辨率（改完核心服务会重开采集卡）">
     <option value="auto">分辨率：自动</option>
     <option value="1920x1080">1920×1080</option>
@@ -724,7 +916,11 @@ const PAGE: &str = r##"<!doctype html>
   </select>
   <span class="pill" id="resmsg"></span>
 </div>
-<div class="stage" id="stage">视频通道待接入（WebRTC / MJPEG 下一步实现）</div>
+<div class="stage" id="stage">
+  <canvas id="screen" tabindex="0" width="1280" height="720"></canvas>
+  <div id="stagehint">正在连接画面…</div>
+</div>
+<div class="kbdwire">点一下画面即可接管键鼠（键盘事件只在画面获得焦点后发送）</div>
 <div class="wrap">
   <div class="card"><h3>链路</h3>
     <div class="kv"><span>被控机方向</span><b id="dir">—</b></div>
@@ -858,6 +1054,139 @@ document.getElementById('agpull').onclick = async () => {
   else { resMsg.textContent = '取回失败：' + (j.error || '被控机还没上报过'); }
 };
 agRefresh(); setInterval(agRefresh, 3000);
+
+
+// —— 画面：轮询一帧 JPEG 画到 canvas ——
+const cv = document.getElementById('screen');
+const cctx = cv.getContext('2d', { alpha: false });
+const hint = document.getElementById('stagehint');
+let frameErr = 0, running = true, lastSeq = -1;
+let fpsN = 0, fpsT0 = performance.now();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const ts = () => (token ? '?t=' + encodeURIComponent(token) : '?');
+async function frameLoop() {
+  while (running) {
+    try {
+      const r = await fetch('/api/frame' + ts() + '&n=' + (lastSeq + 1), { cache: 'no-store' });
+      if (r.status === 200) {
+        const blob = await r.blob();
+        const bmp = await createImageBitmap(blob);
+        if (cv.width !== bmp.width || cv.height !== bmp.height) {
+          cv.width = bmp.width; cv.height = bmp.height;
+        }
+        cctx.drawImage(bmp, 0, 0);
+        if (bmp.close) bmp.close();
+        hint.style.display = 'none';
+        frameErr = 0;
+        lastSeq++;
+        fpsN++;
+        const now = performance.now();
+        if (now - fpsT0 > 800) {
+          const q = Math.round(fpsN * 1000 / (now - fpsT0));
+          document.getElementById('fps').textContent =
+            '画面 ' + q + 'fps · ' + cv.width + '×' + cv.height;
+          fpsN = 0; fpsT0 = now;
+        }
+        await sleep(12);
+      } else if (r.status === 204) {
+        hint.textContent = '等待采集卡出图…';
+        hint.style.display = '';
+        await sleep(120);
+      } else {
+        hint.textContent = '取画面失败 HTTP ' + r.status;
+        hint.style.display = '';
+        await sleep(600);
+      }
+    } catch (e) {
+      frameErr++;
+      hint.textContent = '画面断开：' + e.message + '（正在重试）';
+      hint.style.display = '';
+      await sleep(Math.min(2000, 200 * frameErr));
+    }
+  }
+}
+frameLoop();
+
+// —— 键鼠回灌 ——
+const HID = {
+  KeyA:4,KeyB:5,KeyC:6,KeyD:7,KeyE:8,KeyF:9,KeyG:10,KeyH:11,KeyI:12,KeyJ:13,
+  KeyK:14,KeyL:15,KeyM:16,KeyN:17,KeyO:18,KeyP:19,KeyQ:20,KeyR:21,KeyS:22,KeyT:23,
+  KeyU:24,KeyV:25,KeyW:26,KeyX:27,KeyY:28,KeyZ:29,
+  Digit1:30,Digit2:31,Digit3:32,Digit4:33,Digit5:34,Digit6:35,Digit7:36,Digit8:37,Digit9:38,Digit0:39,
+  Enter:40,Escape:41,Backspace:42,Tab:43,Space:44,Minus:45,Equal:46,
+  BracketLeft:47,BracketRight:48,Backslash:49,Semicolon:51,Quote:52,Backquote:53,
+  Comma:54,Period:55,Slash:56,CapsLock:57,
+  F1:58,F2:59,F3:60,F4:61,F5:62,F6:63,F7:64,F8:65,F9:66,F10:67,F11:68,F12:69,
+  PrintScreen:70,ScrollLock:71,Pause:72,Insert:73,Home:74,PageUp:75,Delete:76,End:77,PageDown:78,
+  ArrowRight:79,ArrowLeft:80,ArrowDown:81,ArrowUp:82,NumLock:83,
+  NumpadDivide:84,NumpadMultiply:85,NumpadSubtract:86,NumpadAdd:87,NumpadEnter:88,
+  Numpad1:89,Numpad2:90,Numpad3:91,Numpad4:92,Numpad5:93,Numpad6:94,Numpad7:95,Numpad8:96,Numpad9:97,
+  Numpad0:98,NumpadDecimal:99,IntlBackslash:100,ContextMenu:101
+};
+const MOD = { ShiftLeft:2,ShiftRight:32,ControlLeft:1,ControlRight:16,AltLeft:4,AltRight:64,MetaLeft:8,MetaRight:128 };
+const input = o => fetch('/api/input' + ts(), {
+  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(o)
+}).catch(() => {});
+
+let mods = 0, pressed = [], btn = 0;
+let mouseBusy = false, mouseDirty = false, mouseState = { x: 0, y: 0 };
+function sendMouse() {
+  if (mouseBusy) { mouseDirty = true; return; }
+  mouseBusy = true;
+  const p = mouseState;
+  input({ k: 'm', x: p.x, y: p.y, b: btn, w: 0 }).finally(() => {
+    mouseBusy = false;
+    if (mouseDirty) { mouseDirty = false; sendMouse(); }
+  });
+}
+function norm(e) {
+  const r = cv.getBoundingClientRect();
+  mouseState = {
+    x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
+    y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))
+  };
+}
+cv.addEventListener('mousemove', e => { norm(e); sendMouse(); });
+const BMASK = b => (b === 0 ? 1 : b === 1 ? 4 : b === 2 ? 2 : 0);
+cv.addEventListener('mousedown', e => {
+  e.preventDefault(); cv.focus(); norm(e);
+  btn |= BMASK(e.button); sendMouse();
+});
+window.addEventListener('mouseup', e => {
+  btn &= ~BMASK(e.button); sendMouse();
+});
+cv.addEventListener('contextmenu', e => e.preventDefault());
+cv.addEventListener('wheel', e => {
+  e.preventDefault();
+  const p = mouseState;
+  input({ k: 'm', x: p.x, y: p.y, b: btn, w: e.deltaY > 0 ? 1 : -1 });
+}, { passive: false });
+cv.addEventListener('click', () => cv.focus());
+
+window.addEventListener('keydown', e => {
+  if (document.activeElement !== cv) return;
+  const bit = MOD[e.code];
+  if (bit) { mods |= bit; e.preventDefault(); input({ k: 'k', m: mods, keys: pressed }); return; }
+  const u = HID[e.code];
+  if (!u) return;
+  e.preventDefault();
+  if (!pressed.includes(u) && pressed.length < 6) pressed.push(u);
+  input({ k: 'k', m: mods, keys: pressed });
+});
+window.addEventListener('keyup', e => {
+  if (document.activeElement !== cv) return;
+  const bit = MOD[e.code];
+  if (bit) { mods &= ~bit; e.preventDefault(); input({ k: 'k', m: mods, keys: pressed }); return; }
+  const u = HID[e.code];
+  if (!u) return;
+  e.preventDefault();
+  pressed = pressed.filter(x => x !== u);
+  input({ k: 'k', m: mods, keys: pressed });
+});
+window.addEventListener('blur', () => {
+  mods = 0; pressed = []; btn = 0;
+  input({ k: 'k', m: 0, keys: [] });
+});
 
 tick(); setInterval(tick, 1000);
 </script>
