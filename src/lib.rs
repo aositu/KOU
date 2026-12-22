@@ -26,6 +26,8 @@ pub enum MenuAction {
 
 #[cfg(target_os = "macos")]
 pub mod macos_menu;
+#[cfg(target_os = "macos")]
+pub mod hotkey_global;
 pub mod clipboard;
 
 #[cfg(not(windows))]

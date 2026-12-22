@@ -284,6 +284,11 @@ pub struct App {
     video_rect: Option<egui::Rect>,
     /// 调试/自动化：到点后自动适配一次窗口（KOU_FIT=1）。
     fit_at: Option<Instant>,
+    /// 全局热键开关的落地实现（由 main 注入，因为要拿 EventLoopProxy）。
+    #[allow(clippy::type_complexity)]
+    pub hotkey_toggle: Option<Box<dyn Fn(bool) -> Result<(), String>>>,
+    /// 全局热键已开但系统没授权时，侧栏提示用。
+    pub hotkey_trusted: bool,
 
     // —— 输入 ——
     kbd: KeyboardState,
@@ -457,6 +462,8 @@ impl App {
             stretch: false,
             video_rect: None,
             fit_at: None,
+            hotkey_toggle: None,
+            hotkey_trusted: false,
             kbd: KeyboardState::new(),
             mouse: MouseState::new(),
             kbd_enabled: true,
@@ -704,6 +711,51 @@ impl App {
     /// 调试/自动化：等第一帧到了自动适配一次窗口（KOU_FIT=1 时启动调用）。
     pub fn fit_when_ready(&mut self) {
         self.fit_at = Some(Instant::now() + Duration::from_secs(3));
+    }
+
+    /// 打开 / 关闭全局热键。没授权时给出可操作的提示，不静默失败。
+    pub fn set_global_hotkeys(&mut self, on: bool) {
+        if self.hotkey_toggle.is_none() {
+            self.toast("全局热键在当前平台不可用", pal().warn);
+            return;
+        }
+        // 借用要在调用结束前就放开，后面还要改 self（toast / 配置）
+        let result = (self.hotkey_toggle.as_ref().unwrap())(on);
+        match result {
+            Ok(()) => {
+                self.config.global_hotkeys = on;
+                self.save_config();
+                let msg = if on {
+                    "全局热键已开：KOU 不在前台时 ⌘⇧V / ⌘⇧P / ⌘⇧F 也生效"
+                } else {
+                    "全局热键已关"
+                };
+                self.toast(msg, pal().accent);
+            }
+            Err(e) => {
+                self.config.global_hotkeys = false;
+                self.save_config();
+                self.toast(format!("开不了全局热键：{e}"), pal().bad);
+                self.shared.log(format!(
+                    "全局热键安装失败：{e}（系统设置 → 隐私与安全性 → 辅助功能 里给 KOU 打勾后重开）"
+                ));
+                #[cfg(target_os = "macos")]
+                crate::hotkey_global::open_accessibility_settings();
+            }
+        }
+        self.hotkey_trusted = self.hotkey_allowed();
+    }
+
+    /// 当前系统是否已经给了辅助功能权限（macOS）。
+    fn hotkey_allowed(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            crate::hotkey_global::trusted()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     /// 一键暂停 / 恢复本机键鼠转发（egui 菜单和 ⌘⇧P 共用）。
@@ -2746,6 +2798,20 @@ impl App {
         ui.separator();
         ui.checkbox(&mut self.kbd_enabled, "键盘透传");
         ui.checkbox(&mut self.mouse_enabled, "鼠标控制");
+        // 全局热键：窗口不在前台也能用 ⌘⇧V / ⌘⇧P / ⌘⇧F
+        let mut gh = self.config.global_hotkeys;
+        let trusted = self.hotkey_allowed();
+        let r = ui
+            .checkbox(&mut gh, "全局热键")
+            .on_hover_text(if trusted {
+                "KOU 不在前台时 ⌘⇧V 粘贴 / ⌘⇧P 暂停 / ⌘⇧F 全屏 也生效（只监听，不吞键）"
+            } else {
+                "需要「辅助功能」权限：勾上后会跳到系统设置，给 KOU 打勾再回来开一次"
+            });
+        if r.changed() {
+            self.set_global_hotkeys(gh);
+        }
+        self.hotkey_trusted = trusted;
         ui.separator();
         ui.menu_button("快捷热键 ▸", |ui| {
             for (label, expr) in [

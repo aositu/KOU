@@ -80,6 +80,8 @@ pub struct Config {
     /// 鼠标报文上限频率（Hz）。采集卡/被控机的 HID 轮询有上限，
     /// 60 最省、1000 最跟手；默认 125。
     pub mouse_hz: u32,
+    /// 全局热键：KOU 不在前台时 ⌘⇧V / ⌘⇧P / ⌘⇧F 也生效（需要辅助功能授权）。
+    pub global_hotkeys: bool,
     /// 指针校准：绝对坐标的百分比偏移（-10.0..=10.0，0 = 不校正）。
     ///
     /// 采集卡画面比被控机实际桌面晚几行/几列的时候，点哪儿都差一点。
@@ -189,6 +191,7 @@ impl Default for Config {
             click_fx: true,
             always_on_top: false,
             mouse_hz: 125,
+            global_hotkeys: false,
             cursor_offset_x: 0.0,
             cursor_offset_y: 0.0,
             auto_lock: false,

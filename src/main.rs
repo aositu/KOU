@@ -719,6 +719,9 @@ enum KvmEvent {
     Redraw(Duration),
     /// 原生菜单栏点了一下（动作在 AppKit 的 runloop 里产生，只能这样转回来）
     Menu(kou::MenuAction),
+    /// 全局热键按下（CGEventTap 回调里投递过来）
+    #[cfg(target_os = "macos")]
+    Hot(kou::hotkey_global::GlobalHotkey),
 }
 
 impl Clone for KvmEvent {
@@ -726,6 +729,8 @@ impl Clone for KvmEvent {
         match self {
             Self::Redraw(d) => Self::Redraw(*d),
             Self::Menu(a) => Self::Menu(*a),
+            #[cfg(target_os = "macos")]
+            Self::Hot(h) => Self::Hot(*h),
         }
     }
 }
@@ -838,6 +843,31 @@ impl ApplicationHandler<KvmEvent> for KvmApp {
         if std::env::var("KOU_FIT").is_ok() {
             state.fit_when_ready();
         }
+        // 全局热键：给 App 塞一个"安装/关闭"的实现（要拿 EventLoopProxy 投事件）
+        #[cfg(target_os = "macos")]
+        {
+            let proxy_hk = self.proxy.clone();
+            state.hotkey_trusted = kou::hotkey_global::trusted();
+            state.hotkey_toggle = Some(Box::new(move |on: bool| {
+                if on {
+                    let p = proxy_hk.clone();
+                    kou::hotkey_global::install(move |hk| {
+                        let _ = p.send_event(KvmEvent::Hot(hk));
+                    })
+                } else {
+                    kou::hotkey_global::set_enabled(false);
+                    Ok(())
+                }
+            }));
+            // 上次开着就顺手装回来（权限撤了会失败，只记日志，不挡启动）
+            if state.config.global_hotkeys {
+                if let Some(toggle) = &state.hotkey_toggle {
+                    if let Err(e) = toggle(true) {
+                        log::warn!("全局热键未能恢复：{e}");
+                    }
+                }
+            }
+        }
         self.egui_glow = Some(egui_glow);
         self.gl = Some(gl);
         self.gl_window = Some(gl_window);
@@ -947,6 +977,23 @@ impl ApplicationHandler<KvmEvent> for KvmApp {
             }
             return;
         }
+        #[cfg(target_os = "macos")]
+        if let KvmEvent::Hot(hk) = event {
+            use kou::hotkey_global::GlobalHotkey as H;
+            if let (Some(app), Some(gl)) = (self.app.as_mut(), self.gl_window.as_ref()) {
+                match hk {
+                    H::Paste => app.paste(),
+                    H::Pause => app.toggle_input_passthrough(),
+                    H::Fullscreen => app.toggle_fullscreen(gl.window()),
+                    H::Immersive => app.toggle_immersive(gl.window()),
+                    H::Hud => app.toggle_hud(),
+                    H::Sidebar => app.toggle_side_panel(),
+                    H::Shot => app.take_shot(),
+                    H::Record => app.toggle_recording(),
+                }
+            }
+            return;
+        }
         match event {
             KvmEvent::Redraw(delay) => {
                 self.repaint_delay = delay;
@@ -955,6 +1002,8 @@ impl ApplicationHandler<KvmEvent> for KvmApp {
                 }
             }
             KvmEvent::Menu(_) => {} // 上面已处理
+            #[cfg(target_os = "macos")]
+            KvmEvent::Hot(_) => {} // 上面已处理
         }
     }
 
