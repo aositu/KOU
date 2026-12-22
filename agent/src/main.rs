@@ -21,6 +21,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
+
+/// 默认端口，与主控 `crate::agent::AGENT_PORT` 保持一致。
+pub const AGENT_PORT: u16 = 7799;
+
+mod clipboard;
 use serde_json::{json, Value};
 
 fn hostname() -> String {
@@ -39,7 +44,24 @@ fn hostname() -> String {
         .unwrap_or_else(|| "target".into())
 }
 
+/// 让 Windows 控制台按 UTF-8 显示：默认代码页是 GBK，日志里的中文会全变成 `?`。
+#[cfg(windows)]
+fn fix_console_encoding() {
+    extern "system" {
+        fn SetConsoleOutputCP(cp: u32) -> i32;
+        fn SetConsoleCP(cp: u32) -> i32;
+    }
+    unsafe {
+        SetConsoleOutputCP(65001);
+        SetConsoleCP(65001);
+    }
+}
+
+#[cfg(not(windows))]
+fn fix_console_encoding() {}
+
 fn main() {
+    fix_console_encoding();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let get = |key: &str| -> Option<String> {
         args.iter()
@@ -50,7 +72,7 @@ fn main() {
     let host = get("--host").unwrap_or_else(|| "127.0.0.1".into());
     let port = get("--port")
         .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(kou::agent::AGENT_PORT);
+        .unwrap_or(AGENT_PORT);
     let token = get("--token").unwrap_or_default();
     let name = get("--name").unwrap_or_else(hostname);
     let no_write = args.iter().any(|a| a == "--no-write");
@@ -70,7 +92,7 @@ fn main() {
              --allow-fs     允许主控收发文件（默认关闭）\n\
              --allow-fix    允许主控修复本机输入法（改注册表，默认关闭）\n",
             bin = env!("CARGO_PKG_NAME"),
-            port = kou::agent::AGENT_PORT
+            port = AGENT_PORT
         );
         return;
     }
@@ -181,7 +203,7 @@ fn run_once(
         let writer = Arc::clone(&writer);
         std::thread::spawn(move || {
             if once {
-                if let Some(text) = kou::clipboard::read() {
+                if let Some(text) = clipboard::read() {
                     if !text.is_empty() {
                         let msg = json!({"ev": "clip", "text": text}).to_string();
                         if let Ok(mut w) = writer.lock() {
@@ -198,7 +220,7 @@ fn run_once(
             }
             while running.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(400));
-                let Some(text) = kou::clipboard::read() else {
+                let Some(text) = clipboard::read() else {
                     continue;
                 };
                 if text.is_empty() {
@@ -249,7 +271,7 @@ fn run_once(
                 }
                 if no_write {
                     println!("↓ 收到 {} 字（--no-write）：{text}", text.chars().count());
-                } else if kou::clipboard::write(text) {
+                } else if clipboard::write(text) {
                     if !quiet {
                         println!("↓ 已写入本机剪贴板 {} 字", text.chars().count());
                     }

@@ -261,6 +261,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/frame", get(api_frame))
         .route("/api/input", post(api_input))
         .route("/clip", get(clip_page))
+        .route("/agent.exe", get(agent_exe))
         .with_state(state)
 }
 
@@ -311,6 +312,7 @@ async fn run_standalone(opts: WebOptions) -> Result<()> {
         .route("/api/frame", get(api_frame))
         .route("/api/input", post(api_input))
         .route("/clip", get(clip_page))
+        .route("/agent.exe", get(agent_exe))
         .with_state(Arc::clone(&state));
 
     let addr: SocketAddr = format!("{}:{}", opts.host, opts.port)
@@ -369,6 +371,55 @@ fn deny() -> Response {
         StatusCode::UNAUTHORIZED,
         [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
         Body::from(r#"{"error":"unauthorized","hint":"带上 ?t=<token> 再访问"}"#),
+    )
+        .into_response()
+}
+
+/// 找被控机 agent 可执行文件（Windows 版）。按"离程序最近的优先"顺序试。
+///
+/// 打包后的 `KOU.app` 旁边、开发时的 `dist/`、交叉编译产物目录都会搜一遍；
+/// 都没有就返回 None，路由回一段说明文字而不是 404 空页。
+pub fn find_agent_exe() -> Option<std::path::PathBuf> {
+    let mut cands: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            cands.push(dir.join("kou-agent.exe"));
+            cands.push(dir.join("../Resources/kou-agent.exe"));
+            cands.push(dir.join("../../../../kou-agent.exe"));
+        }
+    }
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    cands.push(here.join("dist/kou-agent.exe"));
+    cands.push(here.join("target/x86_64-pc-windows-gnu/release/kou-agent.exe"));
+    cands.push(here.join("agent/kou-agent.exe"));
+    cands.into_iter().find(|p| p.is_file())
+}
+
+/// `GET /agent.exe`：把 Windows 版 agent 直接给被控机下载。
+///
+/// 故意不校验 token：被控机在 KVM 画面里用浏览器下载，多一步鉴权没有意义，
+/// 而 exe 本身不含任何密钥（token 是命令行参数，运行时才给）。
+async fn agent_exe() -> Response {
+    let Some(path) = find_agent_exe() else {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            Body::from("还没有 kou-agent.exe：在工程里执行 cargo build --release -p kou-agent --target x86_64-pc-windows-gnu 后再试"),
+        )
+            .into_response();
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "读不到 kou-agent.exe").into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"kou-agent.exe\"",
+            ),
+        ],
+        Body::from(bytes),
     )
         .into_response()
 }

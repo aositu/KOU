@@ -1620,6 +1620,31 @@ impl App {
         });
     }
 
+    /// 被控机下载 agent 用的地址：`http://<本机局域网 IP>:<网页端口>/agent.exe`。
+    ///
+    /// 用 `best_lan_ip()` 而不是 127.0.0.1——这条地址是给**另一台机器**用的。
+    fn agent_download_url(&self) -> String {
+        let ip = crate::netinfo::best_lan_ip().unwrap_or_else(|| "127.0.0.1".into());
+        format!("http://{}:{}/agent.exe", ip, self.config.web_port)
+    }
+
+    /// 一行能在被控机 PowerShell / cmd 里直接跑的安装命令。
+    ///
+    /// 只用 `curl.exe`（Win10 1803+ 自带）+ `%TEMP%`，不依赖 PowerShell 执行策略，
+    /// 也不落盘到需要管理员权限的目录；整行都是 ASCII，HID 逐字敲得出来。
+    fn agent_bootstrap_cmd(&self) -> String {
+        let ip = crate::netinfo::best_lan_ip().unwrap_or_else(|| "127.0.0.1".into());
+        let port = self.config.web_port;
+        let token = if self.config.web_token.is_empty() {
+            String::new()
+        } else {
+            format!(" --token {}", self.config.web_token)
+        };
+        format!(
+            "curl.exe -o ka.exe http://{ip}:{port}/agent.exe && ka.exe --host {ip}{token}"
+        )
+    }
+
     /// 被控机 agent 是否在线（在线就能走 Unicode 直输 / 文件 / 终端 / 体检）。
     fn agent_online(&self) -> bool {
         self.shared
@@ -2730,11 +2755,13 @@ impl App {
             None => "还没取过".to_string(),
         };
         ui.label(RichText::new(slot).size(11.0).color(pal().dim));
-        ui.label(
-            RichText::new("中文 / emoji 直发需要 kou-agent")
-                .size(11.0)
-                .color(pal().dim),
-        );
+        if !self.agent_online() {
+            ui.label(
+                RichText::new("中文 / emoji 直发需要 kou-agent")
+                    .size(11.0)
+                    .color(pal().dim),
+            );
+        }
     }
 
     /// 设备：U 盘口（第三口）+ 被控机锁定键 + 读被控机信息
@@ -2890,15 +2917,34 @@ impl App {
         }
         if !ready {
             ui.separator();
-            if ui
-                .button("安装 kou-agent…")
-                .on_hover_text("被控机还没装 agent：打开设置侧栏，最后一段有安装与复制命令")
-                .clicked()
-            {
-                self.config.show_side = true;
-                self.save_config();
-                self.toast("右侧栏「被控机 agent」一段可以复制安装命令", pal().accent);
-            }
+            ui.label(
+                RichText::new("被控机 agent 未连接")
+                    .size(10.5)
+                    .color(pal().warn),
+            );
+            let cmd = self.agent_bootstrap_cmd();
+            ui.horizontal(|ui| {
+                if ui
+                    .button("复制安装命令")
+                    .on_hover_text("复制一行 PowerShell 命令，在被控机里粘贴回车即可")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(cmd.clone());
+                    self.toast("安装命令已复制，到被控机里粘贴回车", pal().accent);
+                }
+                if ui
+                    .button("直接敲过去")
+                    .on_hover_text("把这条命令逐字打进被控机（需要先点一下被控机的 PowerShell 窗口）")
+                    .clicked()
+                {
+                    self.type_text_hid(cmd.clone(), true);
+                }
+            });
+            ui.label(
+                RichText::new(format!("或浏览器打开 {}", self.agent_download_url()))
+                    .size(10.0)
+                    .color(pal().dim),
+            );
         }
     }
 

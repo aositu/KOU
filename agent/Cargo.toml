@@ -1,0 +1,10 @@
+[package]
+name = "kou-agent"
+version = "0.1.0"
+edition = "2021"
+description = "KOU 被控机 agent：双向剪贴板、Unicode 直输、聊天 / 终端 / 文件通道。"
+license = "MIT"
+
+[dependencies]
+serde_json = "1.0.157"
+base64 = "0.22"

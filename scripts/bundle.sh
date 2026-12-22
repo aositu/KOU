@@ -24,6 +24,17 @@ cp resources/Info.plist "$APP/Contents/Info.plist"
 cp resources/Kou.icns "$APP/Contents/Resources/Kou.icns"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
+# 被控机 agent（Windows x64）一起装进 Resources：
+# 主控网页的 /agent.exe 就是从这里发出去的，被控机浏览器一点就下载。
+AGENT_EXE="target/x86_64-pc-windows-gnu/release/kou-agent.exe"
+if [[ -f "$AGENT_EXE" ]]; then
+  cp "$AGENT_EXE" "$APP/Contents/Resources/kou-agent.exe"
+  echo "==> 已内置 kou-agent.exe（$(du -h "$AGENT_EXE" | cut -f1)）"
+else
+  echo "==> 警告：没有 $AGENT_EXE，网页下载会提示先交叉编译"
+  echo "    cargo build --release -p kou-agent --target x86_64-pc-windows-gnu"
+fi
+
 # 内置一份中文字体，换到没有该字体的机器上界面也不会变方框。
 FONT_SRC="/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
 if [[ -f "$FONT_SRC" ]]; then

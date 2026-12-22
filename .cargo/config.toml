@@ -1,0 +1,5 @@
+# 交叉编译被控机 agent（Windows x64）时用的链接器。
+# mingw-w64 由 Homebrew 提供；Windows 目标没有系统链接器，必须显式指定。
+[target.x86_64-pc-windows-gnu]
+linker = "/opt/homebrew/bin/x86_64-w64-mingw32-gcc"
+ar = "/opt/homebrew/bin/x86_64-w64-mingw32-ar"
