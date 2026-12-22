@@ -934,6 +934,8 @@ impl ApplicationHandler<KvmEvent> for KvmApp {
                     kou::MenuAction::ToggleFullscreen => app.toggle_fullscreen(gl.window()),
                     kou::MenuAction::ToggleImmersive => app.toggle_immersive(gl.window()),
                     kou::MenuAction::ToggleSidebar => app.toggle_side_panel(),
+                    kou::MenuAction::ToWindow => app.to_window(gl.window()),
+                    kou::MenuAction::ToggleHud => app.toggle_hud(),
                 }
             }
             return;
@@ -1036,6 +1038,13 @@ impl KvmApp {
                 KeyCode::KeyV => {
                     if let Some(app) = self.app.as_mut() {
                         app.paste();
+                    }
+                    return true;
+                }
+                // ⌘⇧D：帧率 / 画质 HUD
+                KeyCode::KeyD => {
+                    if let Some(app) = self.app.as_mut() {
+                        app.toggle_hud();
                     }
                     return true;
                 }

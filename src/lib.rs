@@ -16,6 +16,10 @@ pub enum MenuAction {
     ToggleFullscreen,
     ToggleImmersive,
     ToggleSidebar,
+    /// 回到普通窗口态（全屏/沉浸都退掉）。
+    ToWindow,
+    /// 画质 HUD 开关。
+    ToggleHud,
 }
 
 #[cfg(target_os = "macos")]

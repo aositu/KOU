@@ -75,6 +75,12 @@ pub struct Config {
     pub show_local_cursor: bool,
     /// 鼠标点击时在画面上画一圈涟漪：确认"这一下确实发出去了"。
     pub click_fx: bool,
+    /// 指针校准：绝对坐标的百分比偏移（-10.0..=10.0，0 = 不校正）。
+    ///
+    /// 采集卡画面比被控机实际桌面晚几行/几列的时候，点哪儿都差一点。
+    /// 这里按画面宽高的百分比整体平移，比改分辨率省事。
+    pub cursor_offset_x: f32,
+    pub cursor_offset_y: f32,
     /// 断开时锁定被控机（发 Win+L）。
     pub auto_lock: bool,
     /// 被控机登录密码：加密不做，明文存本地配置，只用于 HID 逐字输入。
@@ -176,6 +182,8 @@ impl Default for Config {
             invert_wheel: false,
             show_local_cursor: true,
             click_fx: true,
+            cursor_offset_x: 0.0,
+            cursor_offset_y: 0.0,
             auto_lock: false,
             host_password: String::new(),
             zoom: "fit".into(),

@@ -48,6 +48,16 @@ define_class!(
         fn toggle_sidebar(&self, _sender: Option<&AnyObject>) {
             fire(MenuAction::ToggleSidebar);
         }
+
+        #[unsafe(method(toWindow:))]
+        fn to_window(&self, _sender: Option<&AnyObject>) {
+            fire(MenuAction::ToWindow);
+        }
+
+        #[unsafe(method(toggleHud:))]
+        fn toggle_hud(&self, _sender: Option<&AnyObject>) {
+            fire(MenuAction::ToggleHud);
+        }
     }
 );
 
@@ -101,13 +111,16 @@ pub fn install(handler: impl Fn(MenuAction) + Send + Sync + 'static) {
             item.setTarget(Some(target.as_ref() as &AnyObject));
             view_menu.addItem(&item);
         };
+        add("窗口（回普通窗口态）", sel!(toWindow:));
         add("沉浸模式（⌘⇧I）· 只剩画面", sel!(toggleImmersive:));
         add("全屏（⌘⇧F）", sel!(toggleFullscreen:));
+        view_menu.addItem(&NSMenuItem::separatorItem(mtm));
         add("显示 / 隐藏设置侧栏（⌘⇧B）", sel!(toggleSidebar:));
+        add("帧率 / 画质 HUD（⌘⇧D）", sel!(toggleHud:));
 
         main.addItem(&app_item);
         main.addItem(&view_item);
         app.setMainMenu(Some(&main));
     }
-    log::info!("macOS 菜单栏已安装：视图 → 沉浸模式 / 全屏 / 侧栏");
+    log::info!("macOS 菜单栏已安装：视图 → 窗口 / 沉浸 / 全屏 / 侧栏 / 画质 HUD");
 }
