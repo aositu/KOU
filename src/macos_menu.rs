@@ -58,6 +58,11 @@ define_class!(
         fn toggle_hud(&self, _sender: Option<&AnyObject>) {
             fire(MenuAction::ToggleHud);
         }
+
+        #[unsafe(method(toggleAlwaysOnTop:))]
+        fn toggle_always_on_top(&self, _sender: Option<&AnyObject>) {
+            fire(MenuAction::ToggleAlwaysOnTop);
+        }
     }
 );
 
@@ -116,6 +121,7 @@ pub fn install(handler: impl Fn(MenuAction) + Send + Sync + 'static) {
         add("全屏（⌘⇧F）", sel!(toggleFullscreen:));
         view_menu.addItem(&NSMenuItem::separatorItem(mtm));
         add("显示 / 隐藏设置侧栏（⌘⇧B）", sel!(toggleSidebar:));
+        add("窗口置顶", sel!(toggleAlwaysOnTop:));
         add("帧率 / 画质 HUD（⌘⇧D）", sel!(toggleHud:));
 
         main.addItem(&app_item);

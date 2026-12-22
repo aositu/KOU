@@ -75,6 +75,11 @@ pub struct Config {
     pub show_local_cursor: bool,
     /// 鼠标点击时在画面上画一圈涟漪：确认"这一下确实发出去了"。
     pub click_fx: bool,
+    /// 窗口置顶：带外管理时经常要一边看文档/教程一边看被控机画面。
+    pub always_on_top: bool,
+    /// 鼠标报文上限频率（Hz）。采集卡/被控机的 HID 轮询有上限，
+    /// 60 最省、1000 最跟手；默认 125。
+    pub mouse_hz: u32,
     /// 指针校准：绝对坐标的百分比偏移（-10.0..=10.0，0 = 不校正）。
     ///
     /// 采集卡画面比被控机实际桌面晚几行/几列的时候，点哪儿都差一点。
@@ -182,6 +187,8 @@ impl Default for Config {
             invert_wheel: false,
             show_local_cursor: true,
             click_fx: true,
+            always_on_top: false,
+            mouse_hz: 125,
             cursor_offset_x: 0.0,
             cursor_offset_y: 0.0,
             auto_lock: false,
@@ -298,6 +305,11 @@ impl Config {
         self.record_mbps = self.record_mbps.clamp(4, 40);
         self.key_hold_ms = self.key_hold_ms.clamp(5, 300);
         self.pointer_gain = self.pointer_gain.clamp(0.3, 3.0);
+        // 回报率只认这几档，手改 300 这种也归到最近的档位
+        self.mouse_hz = [60u32, 125, 250, 500, 1000]
+            .into_iter()
+            .min_by_key(|h| h.abs_diff(self.mouse_hz.clamp(30, 1000)))
+            .unwrap_or(125);
         self.zoom_pct = self.zoom_pct.clamp(25.0, 400.0);
         if !matches!(self.zoom.as_str(), "fit" | "one" | "custom") {
             self.zoom = "fit".into();

@@ -227,6 +227,11 @@ pub fn sync_theme(ctx: &egui::Context, pref: &str) {
 
 /// 鼠标绝对模式最小发送间隔（约 125Hz）。
 const MOUSE_SEND_INTERVAL: Duration = Duration::from_millis(8);
+
+/// 回报率（Hz）→ 最小发送间隔。60Hz=16.6ms、125Hz=8ms、1000Hz=1ms。
+fn mouse_interval_for(hz: u32) -> Duration {
+    Duration::from_micros(1_000_000 / hz.clamp(30, 1000).max(1) as u64)
+}
 /// 自动重连间隔。
 const RECONNECT_INTERVAL: Duration = Duration::from_millis(1500);
 
@@ -277,6 +282,8 @@ pub struct App {
     clicks: Vec<ClickFx>,
     stretch: bool,
     video_rect: Option<egui::Rect>,
+    /// 调试/自动化：到点后自动适配一次窗口（KOU_FIT=1）。
+    fit_at: Option<Instant>,
 
     // —— 输入 ——
     kbd: KeyboardState,
@@ -290,6 +297,8 @@ pub struct App {
     wheel_accum: i32,
     last_abs_send: Instant,
     last_rel_flush: Instant,
+    /// 鼠标报文最小间隔（由 `config.mouse_hz` 换算，改档位立刻生效）。
+    mouse_interval: Duration,
     held_mods: u8,
     /// 每个按下的键何时按下，用于保证最小保持时长。
     key_down_at: std::collections::HashMap<KeyCode, Instant>,
@@ -447,6 +456,7 @@ impl App {
             clicks: Vec::new(),
             stretch: false,
             video_rect: None,
+            fit_at: None,
             kbd: KeyboardState::new(),
             mouse: MouseState::new(),
             kbd_enabled: true,
@@ -457,6 +467,7 @@ impl App {
             wheel_accum: 0,
             last_abs_send: Instant::now() - MOUSE_SEND_INTERVAL,
             last_rel_flush: Instant::now(),
+            mouse_interval: mouse_interval_for(config.mouse_hz),
             held_mods: 0,
             key_down_at: std::collections::HashMap::new(),
             config,
@@ -605,6 +616,114 @@ impl App {
         }
         self.toast("MCU 正在重启，稍候会自动重连", pal().warn);
         self.next_reconnect = Some(Instant::now() + Duration::from_millis(2500));
+    }
+
+    /// 鼠标回报率（Hz）换档：写配置 + 立刻生效。
+    ///
+    /// 参考软件把 report_frequency 放在配置里；这里多给一个即时生效，
+    /// 用户换档后甩一下鼠标就能感觉出来，不用重启。
+    pub fn set_mouse_hz(&mut self, hz: u32) {
+        self.config.mouse_hz = hz;
+        self.mouse_interval = mouse_interval_for(hz);
+        self.save_config();
+        self.toast(format!("鼠标回报率 {hz} Hz"), pal().accent);
+    }
+
+    /// 窗口置顶开关（macOS 原生菜单和 egui 菜单都走这里）。
+    pub fn toggle_always_on_top(&mut self, window: &Window) {
+        self.config.always_on_top = !self.config.always_on_top;
+        self.apply_window_prefs(window);
+        self.save_config();
+        let on = self.config.always_on_top;
+        self.toast(
+            if on {
+                "窗口已置顶：切到别的应用也压在上面"
+            } else {
+                "已取消置顶"
+            },
+            pal().accent,
+        );
+    }
+
+    /// 把窗口相关的持久偏好套到真实窗口上（启动 + 菜单切换共用）。
+    pub fn apply_window_prefs(&self, window: &Window) {
+        window.set_window_level(if self.config.always_on_top {
+            winit::window::WindowLevel::AlwaysOnTop
+        } else {
+            winit::window::WindowLevel::Normal
+        });
+    }
+
+    /// 窗口收成「刚好装下画面」：画面 1:1 + 顶栏 + 状态条 + 侧栏。
+    /// 参考软件的 resize window to video。做成菜单项而不是自动，是因为
+    /// 有人喜欢留空白方便拖窗口，强制贴合反而烦。
+    pub fn fit_window_to_video(&mut self, window: &Window) {
+        let dims = self
+            .video
+            .as_ref()
+            .and_then(|v| {
+                v.shared()
+                    .latest
+                    .lock()
+                    .ok()
+                    .and_then(|l| l.as_ref().map(|f| (f.width as f64, f.height as f64)))
+            })
+            .or_else(|| {
+                self.texture
+                    .as_ref()
+                    .map(|t| (t.resolution()[0] as f64, t.resolution()[1] as f64))
+            });
+        let Some((vw, vh)) = dims else {
+            self.toast("还没开播：先有画面再适配窗口", pal().warn);
+            return;
+        };
+        // 全屏 / 沉浸下没有"窗口大小"这回事，先回普通窗口态
+        if self.immersive || self.fullscreen || window.fullscreen().is_some() {
+            self.to_window(window);
+        }
+        let ppp = self.ctx.pixels_per_point().max(0.5) as f64;
+        let bar = 42.0; // 顶栏
+        let status = 26.0; // 状态条
+        let side = if self.config.show_side { 288.0 } else { 0.0 };
+        let mut w = vw / ppp + side;
+        let mut h = vh / ppp + bar + status;
+        // 别超出当前屏幕可用区（外接屏分辨率低的时候尤其要收）
+        if let Some(mon) = window.current_monitor() {
+            let size = mon.size();
+            let sf = mon.scale_factor().max(0.5);
+            let max_w = size.width as f64 / sf - 40.0;
+            let max_h = size.height as f64 / sf - 80.0;
+            let sc = (max_w / w).min(max_h / h).min(1.0);
+            w *= sc;
+            h *= sc;
+        }
+        let _ = window.request_inner_size(winit::dpi::LogicalSize::new(w, h));
+        self.toast(format!("窗口已适配画面 {}×{}", vw as u32, vh as u32), pal().accent);
+    }
+
+    /// 调试/自动化：等第一帧到了自动适配一次窗口（KOU_FIT=1 时启动调用）。
+    pub fn fit_when_ready(&mut self) {
+        self.fit_at = Some(Instant::now() + Duration::from_secs(3));
+    }
+
+    /// 一键暂停 / 恢复本机键鼠转发（egui 菜单和 ⌘⇧P 共用）。
+    pub fn toggle_input_passthrough(&mut self) {
+        let resume = !self.kbd_enabled && !self.mouse_enabled;
+        self.kbd_enabled = resume;
+        self.mouse_enabled = resume;
+        self.release_all_input();
+        let msg = if resume {
+            "已恢复：本机键鼠重新发给被控机"
+        } else {
+            "已暂停：本机键鼠不会动被控机（⌘⇧P 恢复）"
+        };
+        self.toast(msg, pal().accent);
+        self.ctx.request_repaint();
+    }
+
+    /// 本机键鼠当前是否处于"不转发"状态。
+    pub fn input_paused(&self) -> bool {
+        !self.kbd_enabled && !self.mouse_enabled
     }
 
     fn toast(&mut self, msg: impl Into<String>, _color: Color32) {
@@ -1270,7 +1389,7 @@ impl App {
     }
 
     fn send_absolute(&mut self, wheel: i8) {
-        if self.last_abs_send.elapsed() < MOUSE_SEND_INTERVAL && wheel == 0 {
+        if self.last_abs_send.elapsed() < self.mouse_interval && wheel == 0 {
             return;
         }
         self.last_abs_send = Instant::now();
@@ -1286,7 +1405,7 @@ impl App {
     }
 
     fn flush_relative(&mut self, force: bool) {
-        if !force && self.last_rel_flush.elapsed() < MOUSE_SEND_INTERVAL {
+        if !force && self.last_rel_flush.elapsed() < self.mouse_interval {
             return;
         }
         let gain = self.config.pointer_gain.clamp(0.3, 3.0);
@@ -2077,6 +2196,18 @@ impl App {
             self.sync_fullscreen(real_fs);
         }
         self.text_focus = false;
+        // KOU_FIT=1：等画面出帧后自动适配一次窗口尺寸（无鼠标环境回归用）
+        if let Some(t) = self.fit_at {
+            if Instant::now() >= t {
+                if self.texture.is_some() {
+                    self.fit_at = None;
+                    self.fit_window_to_video(window);
+                } else {
+                    self.fit_at = Some(Instant::now() + Duration::from_millis(500));
+                }
+            }
+            ui.ctx().request_repaint();
+        }
         // 切换过 U 盘口的话，半秒后回读一次状态
         self.poll_switch_check();
         // Esc：退出相对模式。
@@ -2496,6 +2627,15 @@ impl App {
         if (self.fullscreen && !self.immersive) && ui.checkbox(&mut self.config.fs_pin_bar, "全屏时常显顶栏").changed() {
             dirty = true;
         }
+        // 置顶：带外管理常要一边看文档一边盯被控机，窗口被盖住很烦
+        if ui
+            .checkbox(&mut self.config.always_on_top, "窗口置顶")
+            .on_hover_text("切到别的应用时窗口仍压在最上层")
+            .changed()
+        {
+            self.apply_window_prefs(window);
+            dirty = true;
+        }
         ui.separator();
         ui.label(RichText::new("缩放").size(10.5).color(pal().dim));
         ui.horizontal(|ui| {
@@ -2515,6 +2655,13 @@ impl App {
                 self.config.zoom_pct = pct;
                 dirty = true;
             }
+        }
+        if ui
+            .add_enabled(self.video.is_some(), egui::Button::new("窗口适配画面"))
+            .on_hover_text("把窗口收成刚好装下画面的尺寸（含顶栏、状态条、侧栏）")
+            .clicked()
+        {
+            self.fit_window_to_video(window);
         }
         ui.separator();
         ui.menu_button("画质 ▸", |ui| {
@@ -2624,6 +2771,27 @@ impl App {
             );
         });
         ui.menu_button("输入手感 ▸", |ui| {
+            // 回报率：跟手程度和 USB 带宽的取舍（参考软件叫 report_frequency）
+            ui.horizontal(|ui| {
+                ui.label("回报率");
+                for hz in [60u32, 125, 250, 500, 1000] {
+                    let on = self.config.mouse_hz == hz;
+                    if ui
+                        .selectable_label(on, format!("{hz}"))
+                        .on_hover_text(match hz {
+                            60 => "最省带宽，指针会有点拖",
+                            125 => "默认，日常够跟手",
+                            250 => "更顺，USB 负载略高",
+                            500 => "接近本地手感",
+                            _ => "最跟手，采集卡/被控机 HID 可能吃不下",
+                        })
+                        .clicked()
+                        && !on
+                    {
+                        self.set_mouse_hz(hz);
+                    }
+                }
+            });
             let mut g = self.config.pointer_gain;
             ui.horizontal(|ui| {
                 ui.label("相对灵敏度");
@@ -2674,7 +2842,7 @@ impl App {
             );
         });
         ui.separator();
-        let off = !self.kbd_enabled && !self.mouse_enabled;
+        let off = self.input_paused();
         let label = if off {
             "恢复本机输入转发"
         } else {
@@ -2682,18 +2850,10 @@ impl App {
         };
         if ui
             .add(egui::Button::new(RichText::new(label).color(pal().bad)))
-            .on_hover_text("本机键鼠不再发给被控机（只想看不想动的时候用）")
+            .on_hover_text("本机键鼠不再发给被控机（只想看不想动的时候用，⌘⇧P）")
             .clicked()
         {
-            self.kbd_enabled = off;
-            self.mouse_enabled = off;
-            self.release_all_input();
-            let msg = if off {
-                "已恢复：本机键鼠重新发给被控机"
-            } else {
-                "已停止转发：本机键鼠不会动被控机"
-            };
-            self.toast(msg, pal().accent);
+            self.toggle_input_passthrough();
         }
         if dirty {
             self.save_config();
@@ -2829,6 +2989,13 @@ impl App {
             }
         });
         ui.separator();
+        if ui
+            .button("复位 HID 卡")
+            .on_hover_text("键鼠彻底失灵（怎么按都没反应）时用：MCU 重启后自动重连")
+            .clicked()
+        {
+            self.reset_mcu();
+        }
         let peers = self.shared.agent_info().map(|a| a.peers.len()).unwrap_or(0);
         if ui
             .add_enabled(peers > 0, egui::Button::new("读取被控机信息"))

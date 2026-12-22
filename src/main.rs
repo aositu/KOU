@@ -828,9 +828,15 @@ impl ApplicationHandler<KvmEvent> for KvmApp {
             );
         }
         gl_window.window().set_visible(true);
+        // 启动就套上窗口偏好（置顶这类是持久设置，得在新窗口上重放一遍）
+        state.apply_window_prefs(gl_window.window());
         // 调试/自动化用：KOU_FS=1 启动即全屏（远程盯屏、无键盘环境验证用）
         if std::env::var("KOU_FS").is_ok() {
             state.toggle_fullscreen(gl_window.window());
+        }
+        // 调试用：KOU_FIT=1 等第一帧到了自动适配一次窗口（无鼠标环境下验证尺寸）
+        if std::env::var("KOU_FIT").is_ok() {
+            state.fit_when_ready();
         }
         self.egui_glow = Some(egui_glow);
         self.gl = Some(gl);
@@ -936,6 +942,7 @@ impl ApplicationHandler<KvmEvent> for KvmApp {
                     kou::MenuAction::ToggleSidebar => app.toggle_side_panel(),
                     kou::MenuAction::ToWindow => app.to_window(gl.window()),
                     kou::MenuAction::ToggleHud => app.toggle_hud(),
+                    kou::MenuAction::ToggleAlwaysOnTop => app.toggle_always_on_top(gl.window()),
                 }
             }
             return;
@@ -1045,6 +1052,13 @@ impl KvmApp {
                 KeyCode::KeyD => {
                     if let Some(app) = self.app.as_mut() {
                         app.toggle_hud();
+                    }
+                    return true;
+                }
+                // ⌘⇧P：暂停 / 恢复本机键鼠转发（参考软件的 Pause）
+                KeyCode::KeyP => {
+                    if let Some(app) = self.app.as_mut() {
+                        app.toggle_input_passthrough();
                     }
                     return true;
                 }

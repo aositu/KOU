@@ -20,6 +20,8 @@ pub enum MenuAction {
     ToWindow,
     /// 画质 HUD 开关。
     ToggleHud,
+    /// 窗口置顶开关。
+    ToggleAlwaysOnTop,
 }
 
 #[cfg(target_os = "macos")]
