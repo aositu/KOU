@@ -239,6 +239,15 @@ enum WhichDir {
     Record,
 }
 
+/// 一次鼠标点击的视觉反馈（画面上扩散的涟漪）。
+struct ClickFx {
+    /// 位置不确定时先留空，等下一帧拿到真实指针位置再补。
+    pos: Option<egui::Pos2>,
+    at: Instant,
+    /// 0=左键 1=右键 2=其它
+    button: u8,
+}
+
 pub struct App {
     ctx: egui::Context,
     notify: Notify,
@@ -264,6 +273,8 @@ pub struct App {
     last_frame_seq: u64,
     /// 暂停画面：把当前帧冻在贴图上，不再往里灌新帧。
     paused: bool,
+    /// 最近几次点击（画涟漪，最多留 8 个）。
+    clicks: Vec<ClickFx>,
     stretch: bool,
     video_rect: Option<egui::Rect>,
 
@@ -433,6 +444,7 @@ impl App {
             texture: None,
             last_frame_seq: 0,
             paused: false,
+            clicks: Vec::new(),
             stretch: false,
             video_rect: None,
             kbd: KeyboardState::new(),
@@ -1163,6 +1175,34 @@ impl App {
         } else {
             self.send_absolute(0);
         }
+        if pressed {
+            self.note_click(button);
+        }
+    }
+
+    /// 记一次点击，稍后在画面上画涟漪（只有真的发出去了才画）。
+    ///
+    /// 位置先不填：winit 的按钮事件比 egui 那一帧早，此刻 `pointer_pos`
+    /// 还是上一次的位置（鼠标可能刚被移进画面），画出来会偏到别处。
+    fn note_click(&mut self, button: winit::event::MouseButton) {
+        if !self.config.click_fx || self.video_rect.is_none() {
+            return;
+        }
+        let idx = match button {
+            winit::event::MouseButton::Left => 0u8,
+            winit::event::MouseButton::Right => 1,
+            _ => 2,
+        };
+        self.clicks.push(ClickFx {
+            pos: None,
+            at: Instant::now(),
+            button: idx,
+        });
+        let n = self.clicks.len();
+        if n > 8 {
+            self.clicks.drain(0..n - 8);
+        }
+        self.ctx.request_repaint();
     }
 
     /// 光标在窗口内移动。
@@ -2455,6 +2495,12 @@ impl App {
         let r = ui
             .checkbox(&mut self.config.show_local_cursor, "显示本机指针")
             .on_hover_text("在本机画面上画一个准星，方便找被控机的指针");
+        if r.changed() {
+            dirty = true;
+        }
+        let r = ui
+            .checkbox(&mut self.config.click_fx, "点击效果")
+            .on_hover_text("每次点击在画面上扩散一圈涟漪，确认这一下发到了被控机");
         if r.changed() {
             dirty = true;
         }
@@ -5289,6 +5335,7 @@ impl App {
         ui.checkbox(&mut self.config.swap_lr, "交换鼠标左右键");
         ui.checkbox(&mut self.config.invert_wheel, "反转滚轮方向");
         ui.checkbox(&mut self.config.show_local_cursor, "显示本机指针 / 准星");
+        ui.checkbox(&mut self.config.click_fx, "点击效果（画面上扩散涟漪）");
         ui.horizontal(|ui| {
             ui.label("相对灵敏度");
             let r = ui.add(
@@ -5506,6 +5553,51 @@ impl App {
                         painter.circle_filled(p, 2.0, Color32::from_white_alpha(235));
                     }
                 }
+            }
+
+            // 点击涟漪：按下后 420ms 内向外扩散淡出（左键青、右键琥珀、其它灰）
+            if !self.clicks.is_empty() {
+                const LIFE: f32 = 0.42;
+                let now = Instant::now();
+                // 补位置：上一个 winit 事件只记了"按下了"，位置用这一帧的指针定
+                let rel = self.rel_mode;
+                let cursor = self.pointer_pos;
+                let vrect = self.video_rect;
+                for c in self.clicks.iter_mut() {
+                    if c.pos.is_none() {
+                        c.pos = if rel {
+                            vrect.map(|r| r.center())
+                        } else {
+                            cursor.filter(|p| vrect.map(|r| r.contains(*p)).unwrap_or(false))
+                        };
+                    }
+                }
+                self.clicks
+                    .retain(|c| c.pos.is_some() && now.duration_since(c.at).as_secs_f32() < LIFE);
+                let painter = ui.painter();
+                for c in &self.clicks {
+                    let Some(pos) = c.pos else { continue };
+                    let t = (now.duration_since(c.at).as_secs_f32() / LIFE).clamp(0.0, 1.0);
+                    let col = match c.button {
+                        0 => Color32::from_rgb(110, 200, 255),
+                        1 => Color32::from_rgb(255, 186, 84),
+                        _ => Color32::from_rgb(190, 190, 200),
+                    };
+                    let r = 6.0 + 24.0 * t;
+                    let a = (1.0 - t).powf(0.9);
+                    // 外环 + 一圈更慢的细环，看起来像水波
+                    painter.circle_stroke(pos, r, egui::Stroke::new(2.6, col.gamma_multiply(a)));
+                    painter.circle_stroke(
+                        pos,
+                        r * 0.62,
+                        egui::Stroke::new(1.2, col.gamma_multiply(a * 0.75)),
+                    );
+                    if t < 0.42 {
+                        let ia = 1.0 - t / 0.42;
+                        painter.circle_filled(pos, 5.0 * ia.max(0.4), col.gamma_multiply(ia));
+                    }
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
             }
 
             // 画质 HUD：帧率 / 分辨率 / 丢帧（排障时开着，平时关）

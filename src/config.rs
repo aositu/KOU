@@ -73,6 +73,8 @@ pub struct Config {
     pub invert_wheel: bool,
     /// 在画面上画出本机指针（相对模式画准星）。
     pub show_local_cursor: bool,
+    /// 鼠标点击时在画面上画一圈涟漪：确认"这一下确实发出去了"。
+    pub click_fx: bool,
     /// 断开时锁定被控机（发 Win+L）。
     pub auto_lock: bool,
     /// 被控机登录密码：加密不做，明文存本地配置，只用于 HID 逐字输入。
@@ -173,6 +175,7 @@ impl Default for Config {
             swap_lr: false,
             invert_wheel: false,
             show_local_cursor: true,
+            click_fx: true,
             auto_lock: false,
             host_password: String::new(),
             zoom: "fit".into(),
