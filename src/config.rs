@@ -28,8 +28,17 @@ pub struct Config {
     pub record_mbps: u32,
     /// 录像是否带声音。
     pub record_audio: bool,
+    /// 录制质量档：high / standard / small / custom。
+    ///
+    /// 档位只是「帧率 + 码率」的预设，选了档就会把 record_fps / record_mbps
+    /// 一起改写；之后手动拖滑块会自动变成 custom，避免预设和实际值对不上。
+    pub record_quality: String,
     /// 启动后自动开播。
     pub auto_video: bool,
+    /// 画面上要不要浮一张「上手提示」卡片（点过 × 就永久关掉，可再打开）。
+    pub show_tips: bool,
+    /// 界面语言：zh / en（只覆盖菜单与主框架，其余文案先保持中文）。
+    pub lang: String,
     /// 上次用的摄像头名（恢复选择用）。
     pub camera: Option<String>,
     /// 采集分辨率，形如 "1920x1080"；None = 自动（挑能开起来的最高档）。
@@ -170,7 +179,10 @@ impl Default for Config {
             record_fps: 30,
             record_mbps: 12,
             record_audio: true,
+            record_quality: "standard".into(),
             auto_video: true,
+            show_tips: true,
+            lang: "zh".into(),
             camera: None,
             cam_res: None,
             mouse_rel: false,
@@ -306,6 +318,12 @@ impl Config {
         self.audio_offset_ms = self.audio_offset_ms.clamp(-300, 300);
         self.record_fps = if self.record_fps >= 50 { 60 } else { 30 };
         self.record_mbps = self.record_mbps.clamp(4, 40);
+        if !matches!(
+            self.record_quality.as_str(),
+            "high" | "standard" | "small" | "custom"
+        ) {
+            self.record_quality = "standard".into();
+        }
         self.key_hold_ms = self.key_hold_ms.clamp(5, 300);
         self.pointer_gain = self.pointer_gain.clamp(0.3, 3.0);
         // 回报率只认这几档，手改 300 这种也归到最近的档位
@@ -323,6 +341,9 @@ impl Config {
         self.fs_bar_hide_ms = self.fs_bar_hide_ms.min(5000);
         if !matches!(self.theme.as_str(), "auto" | "dark" | "light") {
             self.theme = "auto".into();
+        }
+        if !matches!(self.lang.as_str(), "zh" | "en") {
+            self.lang = "zh".into();
         }
         if self.shot_dir.as_os_str().is_empty() {
             self.shot_dir = Self::default().shot_dir;

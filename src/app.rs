@@ -21,6 +21,7 @@ use winit::window::Window;
 
 use crate::audio::AudioLink;
 use crate::config::{self, Config};
+use crate::i18n::t;
 use crate::input::{self, KeyboardState, MouseState};
 use crate::keymap::{char_usage, hid_usage, modifier_bit};
 use crate::protocol::*;
@@ -321,6 +322,10 @@ pub struct App {
     last_pull: Option<String>,
     /// 切过 U 盘口之后，等固件动作完再回读一次状态。
     switch_after: Option<Instant>,
+    /// 指示灯手写颜色（WS2812B）；固件自动模式下会被状态色覆盖。
+    led_rgb: [u8; 3],
+    /// 上手提示卡片是否还开着（启动时按 config.show_tips 决定）。
+    tip_open: bool,
     /// 快捷键库编辑器：名称 / 组合键表达式草稿。
     sc_name: String,
     sc_combo: String,
@@ -429,6 +434,8 @@ impl App {
         let (fs_job_tx, fs_job_rx) = std::sync::mpsc::channel::<JobMsg>();
         // USB 服务线程必须在 UI 线程之外常驻（见 usb.rs 里 UsbService 的说明）
         let config = Config::load();
+        let tips_on = config.show_tips;
+        crate::i18n::set_lang(&config.lang);
         let service = match Service::open(Arc::clone(&shared), Arc::clone(&notify)) {
             Ok(s) => {
                 if s.is_bus() {
@@ -484,6 +491,8 @@ impl App {
             clipboard: String::new(),
             last_pull: None,
             switch_after: None,
+            led_rgb: [24, 96, 200],
+            tip_open: tips_on,
             sc_name: String::new(),
             sc_combo: String::new(),
             show_chat: false,
@@ -2297,6 +2306,7 @@ impl App {
             self.side_panel(ui, window);
         }
         self.video_panel(ui);
+        self.tip_overlay(ui.ctx());
         self.agent_windows(ui.ctx());
 
         // 破坏性动作的二次确认
@@ -2313,12 +2323,12 @@ impl App {
                     ui.label(RichText::new(body).color(pal().text));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        let go = egui::Button::new(RichText::new("确认").strong().color(Color32::WHITE))
+                        let go = egui::Button::new(RichText::new(t("确认")).strong().color(Color32::WHITE))
                             .fill(Color32::from_rgb(0x8c, 0x1f, 0x1f));
                         if ui.add(go).clicked() {
                             self.apply_confirm();
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(t("取消")).clicked() {
                             self.pending_confirm = None;
                         }
                     });
@@ -2541,46 +2551,46 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let dot = if connected { pal().accent } else { pal().bad };
-                ui.label(RichText::new("●").color(dot).size(11.0))
+                ui.label(RichText::new(t("●")).color(dot).size(11.0))
                     .on_hover_text(if connected { "已连接被控机" } else { "未连接" });
                 if connected {
-                    if ui.button("断开").clicked() {
+                    if ui.button(t("断开")).clicked() {
                         self.disconnect();
                     }
                 } else {
-                    if ui.button("连接").clicked() {
+                    if ui.button(t("连接")).clicked() {
                         self.connect();
                     }
-                    if ui.button("扫描").clicked() {
+                    if ui.button(t("扫描")).clicked() {
                         self.refresh_devices();
                     }
                 }
                 ui.separator();
 
-                ui.menu_button("设备 ▾", |ui| {
+                ui.menu_button(t("设备 ▾"), |ui| {
                     self.menu_device(ui);
                     close_menu_on_leave(ui);
                 });
-                ui.menu_button("视图 ▾", |ui| {
+                ui.menu_button(t("视图 ▾"), |ui| {
                     self.menu_view(ui, window);
                     close_menu_on_leave(ui);
                 });
-                ui.menu_button("输入 ▾", |ui| {
+                ui.menu_button(t("输入 ▾"), |ui| {
                     self.menu_input(ui, window);
                     close_menu_on_leave(ui);
                 });
-                ui.menu_button("剪贴板 ▾", |ui| {
+                ui.menu_button(t("剪贴板 ▾"), |ui| {
                     self.menu_clip(ui);
                     close_menu_on_leave(ui);
                 });
-                ui.menu_button("会话 ▾", |ui| {
+                ui.menu_button(t("会话 ▾"), |ui| {
                     self.menu_session(ui);
                     close_menu_on_leave(ui);
                 });
                 let rec_label = if self.is_recording() {
-                    "● 录制 ▾".to_string()
+                    t("● 录制 ▾").to_string()
                 } else {
-                    "录制 ▾".to_string()
+                    t("录制 ▾").to_string()
                 };
                 ui.menu_button(rec_label, |ui| {
                     self.menu_record(ui);
@@ -2590,12 +2600,12 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // ✕ 关闭会话：断开 + 停画面（释放采集卡）
                     let close = egui::Button::new(
-                        RichText::new("✕").color(Color32::WHITE).strong(),
+                        RichText::new(t("✕")).color(Color32::WHITE).strong(),
                     )
                     .fill(Color32::from_rgb(0x8c, 0x1f, 0x1f));
                     if ui
                         .add(close)
-                        .on_hover_text("关闭会话：断开连接并释放采集卡")
+                        .on_hover_text(t("关闭会话：断开连接并释放采集卡"))
                         .clicked()
                     {
                         self.disconnect();
@@ -2604,7 +2614,7 @@ impl App {
                     // ⚙ 设置侧栏开关
                     let side_on = self.config.show_side;
                     let gear = egui::Button::new(
-                        RichText::new("⚙")
+                        RichText::new(t("⚙"))
                             .size(14.0)
                             .color(if side_on { pal().accent } else { pal().text }),
                     );
@@ -2619,7 +2629,7 @@ impl App {
                     // ▤ 帧率 / 画质 HUD
                     let hud_on = self.config.hud;
                     let hud = egui::Button::new(
-                        RichText::new("▤")
+                        RichText::new(t("▤"))
                             .size(14.0)
                             .color(if hud_on { pal().accent } else { pal().text }),
                     );
@@ -2641,11 +2651,11 @@ impl App {
         let mut dirty = false;
         let imm = self.immersive;
         let fs = self.fullscreen;
-        ui.label(RichText::new("显示").size(10.5).color(pal().dim));
+        ui.label(RichText::new(t("显示")).size(10.5).color(pal().dim));
         ui.horizontal(|ui| {
             if ui
                 .selectable_label(!fs && !imm, "窗口")
-                .on_hover_text("普通窗口，顶栏常驻")
+                .on_hover_text(t("普通窗口，顶栏常驻"))
                 .clicked()
             {
                 if imm {
@@ -2657,7 +2667,7 @@ impl App {
             }
             if ui
                 .selectable_label(imm, "沉浸")
-                .on_hover_text("只剩画面，顶栏和状态条都不出现（⌘⇧I）")
+                .on_hover_text(t("只剩画面，顶栏和状态条都不出现（⌘⇧I）"))
                 .clicked()
                 && !imm
             {
@@ -2665,7 +2675,7 @@ impl App {
             }
             if ui
                 .selectable_label(fs && !imm, "全屏")
-                .on_hover_text("全屏，鼠标贴屏幕顶部可唤出顶栏（⌘⇧F）")
+                .on_hover_text(t("全屏，鼠标贴屏幕顶部可唤出顶栏（⌘⇧F）"))
                 .clicked()
                 && (!fs || imm)
             {
@@ -2676,20 +2686,20 @@ impl App {
                 }
             }
         });
-        if (self.fullscreen && !self.immersive) && ui.checkbox(&mut self.config.fs_pin_bar, "全屏时常显顶栏").changed() {
+        if (self.fullscreen && !self.immersive) && ui.checkbox(&mut self.config.fs_pin_bar, t("全屏时常显顶栏")).changed() {
             dirty = true;
         }
         // 置顶：带外管理常要一边看文档一边盯被控机，窗口被盖住很烦
         if ui
             .checkbox(&mut self.config.always_on_top, "窗口置顶")
-            .on_hover_text("切到别的应用时窗口仍压在最上层")
+            .on_hover_text(t("切到别的应用时窗口仍压在最上层"))
             .changed()
         {
             self.apply_window_prefs(window);
             dirty = true;
         }
         ui.separator();
-        ui.label(RichText::new("缩放").size(10.5).color(pal().dim));
+        ui.label(RichText::new(t("缩放")).size(10.5).color(pal().dim));
         ui.horizontal(|ui| {
             for (k, name) in [("fit", "适应"), ("one", "1:1"), ("custom", "自定义")] {
                 if ui.selectable_label(self.config.zoom == k, name).clicked() {
@@ -2709,14 +2719,14 @@ impl App {
             }
         }
         if ui
-            .add_enabled(self.video.is_some(), egui::Button::new("窗口适配画面"))
-            .on_hover_text("把窗口收成刚好装下画面的尺寸（含顶栏、状态条、侧栏）")
+            .add_enabled(self.video.is_some(), egui::Button::new(t("窗口适配画面")))
+            .on_hover_text(t("把窗口收成刚好装下画面的尺寸（含顶栏、状态条、侧栏）"))
             .clicked()
         {
             self.fit_window_to_video(window);
         }
         ui.separator();
-        ui.menu_button("画质 ▸", |ui| {
+        ui.menu_button(t("画质 ▸"), |ui| {
             for (k, name) in [
                 ("clear", "清晰 · 自动最高"),
                 ("standard", "标准 · 1080p"),
@@ -2728,8 +2738,8 @@ impl App {
             }
             ui.separator();
             if ui
-                .button("重开采集")
-                .on_hover_text("画面卡住 / 花屏时用：把采集卡关掉重开")
+                .button(t("重开采集"))
+                .on_hover_text(t("画面卡住 / 花屏时用：把采集卡关掉重开"))
                 .clicked()
             {
                 self.refresh_video();
@@ -2737,19 +2747,19 @@ impl App {
         });
         let r = ui
             .checkbox(&mut self.config.show_local_cursor, "显示本机指针")
-            .on_hover_text("在本机画面上画一个准星，方便找被控机的指针");
+            .on_hover_text(t("在本机画面上画一个准星，方便找被控机的指针"));
         if r.changed() {
             dirty = true;
         }
         let r = ui
             .checkbox(&mut self.config.click_fx, "点击效果")
-            .on_hover_text("每次点击在画面上扩散一圈涟漪，确认这一下发到了被控机");
+            .on_hover_text(t("每次点击在画面上扩散一圈涟漪，确认这一下发到了被控机"));
         if r.changed() {
             dirty = true;
         }
         let r = ui
             .checkbox(&mut self.stretch, "画面拉伸铺满")
-            .on_hover_text("不保持比例铺满窗口（画面会变形，只在比例对不上时用）");
+            .on_hover_text(t("不保持比例铺满窗口（画面会变形，只在比例对不上时用）"));
         if r.changed() {
             dirty = true;
         }
@@ -2761,7 +2771,7 @@ impl App {
         };
         if ui
             .add_enabled(self.video.is_some(), egui::Button::new(pause_label))
-            .on_hover_text("把当前这帧冻住，画面不再刷新（截图 / 讲解时用）")
+            .on_hover_text(t("把当前这帧冻住，画面不再刷新（截图 / 讲解时用）"))
             .clicked()
         {
             self.toggle_pause();
@@ -2774,11 +2784,11 @@ impl App {
     /// 输入：鼠标模式 + 键鼠两个开关 + 快捷热键 + 输入手感 + 本机输入不转发
     fn menu_input(&mut self, ui: &mut egui::Ui, window: &Window) {
         let mut dirty = false;
-        ui.label(RichText::new("鼠标模式").size(10.5).color(pal().dim));
+        ui.label(RichText::new(t("鼠标模式")).size(10.5).color(pal().dim));
         ui.horizontal(|ui| {
             if ui
                 .selectable_label(!self.rel_mode, "绝对")
-                .on_hover_text("指针位置直接映射到被控机（默认，日常用这个）")
+                .on_hover_text(t("指针位置直接映射到被控机（默认，日常用这个）"))
                 .clicked()
                 && self.rel_mode
             {
@@ -2788,7 +2798,7 @@ impl App {
             }
             if ui
                 .selectable_label(self.rel_mode, "相对")
-                .on_hover_text("锁定本机指针只发位移（远程游戏 / 建模用），Esc 退出")
+                .on_hover_text(t("锁定本机指针只发位移（远程游戏 / 建模用），Esc 退出"))
                 .clicked()
                 && !self.rel_mode
             {
@@ -2796,8 +2806,8 @@ impl App {
             }
         });
         ui.separator();
-        ui.checkbox(&mut self.kbd_enabled, "键盘透传");
-        ui.checkbox(&mut self.mouse_enabled, "鼠标控制");
+        ui.checkbox(&mut self.kbd_enabled, t("键盘透传"));
+        ui.checkbox(&mut self.mouse_enabled, t("鼠标控制"));
         // 全局热键：窗口不在前台也能用 ⌘⇧V / ⌘⇧P / ⌘⇧F
         let mut gh = self.config.global_hotkeys;
         let trusted = self.hotkey_allowed();
@@ -2813,7 +2823,7 @@ impl App {
         }
         self.hotkey_trusted = trusted;
         ui.separator();
-        ui.menu_button("快捷热键 ▸", |ui| {
+        ui.menu_button(t("快捷热键 ▸"), |ui| {
             for (label, expr) in [
                 ("Ctrl + Alt + Del", "ctrl+alt+del"),
                 ("Ctrl + Shift + Esc", "ctrl+shift+esc"),
@@ -2831,15 +2841,15 @@ impl App {
             }
             ui.separator();
             ui.label(
-                RichText::new("点一下直送被控机，本机不吃这个键")
+                RichText::new(t("点一下直送被控机，本机不吃这个键"))
                     .size(10.0)
                     .color(pal().dim),
             );
         });
-        ui.menu_button("输入手感 ▸", |ui| {
+        ui.menu_button(t("输入手感 ▸"), |ui| {
             // 回报率：跟手程度和 USB 带宽的取舍（参考软件叫 report_frequency）
             ui.horizontal(|ui| {
-                ui.label("回报率");
+                ui.label(t("回报率"));
                 for hz in [60u32, 125, 250, 500, 1000] {
                     let on = self.config.mouse_hz == hz;
                     if ui
@@ -2860,7 +2870,7 @@ impl App {
             });
             let mut g = self.config.pointer_gain;
             ui.horizontal(|ui| {
-                ui.label("相对灵敏度");
+                ui.label(t("相对灵敏度"));
                 if ui
                     .add(egui::Slider::new(&mut g, 0.3..=3.0).fixed_decimals(2))
                     .changed()
@@ -2869,10 +2879,10 @@ impl App {
                     dirty = true;
                 }
             });
-            if ui.checkbox(&mut self.config.swap_lr, "交换左右键").changed() {
+            if ui.checkbox(&mut self.config.swap_lr, t("交换左右键")).changed() {
                 dirty = true;
             }
-            if ui.checkbox(&mut self.config.invert_wheel, "反转滚轮").changed() {
+            if ui.checkbox(&mut self.config.invert_wheel, t("反转滚轮")).changed() {
                 dirty = true;
             }
             let mut hold = self.key_hold_ms as i32;
@@ -2880,7 +2890,7 @@ impl App {
                 .add(
                     egui::Slider::new(&mut hold, 5..=300)
                         .suffix(" ms")
-                        .text("按键保持"),
+                        .text(t("按键保持")),
                 )
                 .changed()
             {
@@ -2890,8 +2900,8 @@ impl App {
             }
             ui.separator();
             if ui
-                .button("松开所有修饰键")
-                .on_hover_text("按键卡住 / 大写锁死时点一次")
+                .button(t("松开所有修饰键"))
+                .on_hover_text(t("按键卡住 / 大写锁死时点一次"))
                 .clicked()
             {
                 self.held_mods = 0;
@@ -2902,7 +2912,7 @@ impl App {
                 }
             }
             ui.label(
-                RichText::new("指针校准 X / Y 在 ⚙ 设置侧栏")
+                RichText::new(t("指针校准 X / Y 在 ⚙ 设置侧栏"))
                     .size(10.0)
                     .color(pal().dim),
             );
@@ -2916,7 +2926,7 @@ impl App {
         };
         if ui
             .add(egui::Button::new(RichText::new(label).color(pal().bad)))
-            .on_hover_text("本机键鼠不再发给被控机（只想看不想动的时候用，⌘⇧P）")
+            .on_hover_text(t("本机键鼠不再发给被控机（只想看不想动的时候用，⌘⇧P）"))
             .clicked()
         {
             self.toggle_input_passthrough();
@@ -2928,36 +2938,36 @@ impl App {
 
     fn menu_clip(&mut self, ui: &mut egui::Ui) {
         if ui
-            .button("发送剪贴板")
-            .on_hover_text("直接发此刻本机剪贴板；有 agent 就 Unicode 直输（中文/emoji 都行），没有就 HID 逐字打字（仅 ASCII）")
+            .button(t("发送剪贴板"))
+            .on_hover_text(t("直接发此刻本机剪贴板；有 agent 就 Unicode 直输（中文/emoji 都行），没有就 HID 逐字打字（仅 ASCII）"))
             .clicked()
         {
             self.paste();
         }
         if ui
-            .button("取回剪贴板")
-            .on_hover_text("读中转页里被控机粘贴上来的内容")
+            .button(t("取回剪贴板"))
+            .on_hover_text(t("读中转页里被控机粘贴上来的内容"))
             .clicked()
         {
             self.fetch_remote_clip();
         }
         ui.separator();
-        if ui.button("中转页").on_hover_text("被控机浏览器打开这个页面，可以双向传文本").clicked() {
+        if ui.button(t("中转页")).on_hover_text(t("被控机浏览器打开这个页面，可以双向传文本")).clicked() {
             let _ = std::process::Command::new("open")
                 .arg(self.clip_page_url())
                 .spawn();
         }
         ui.horizontal(|ui| {
             if ui
-                .button("放进中转")
-                .on_hover_text("把本机剪贴板放进中转槽，被控机在 /clip 页面取走")
+                .button(t("放进中转"))
+                .on_hover_text(t("把本机剪贴板放进中转槽，被控机在 /clip 页面取走"))
                 .clicked()
             {
                 self.push_clip_to_bridge();
             }
             if ui
-                .button("复制链接")
-                .on_hover_text("复制中转页链接，发给被控机用浏览器打开")
+                .button(t("复制链接"))
+                .on_hover_text(t("复制中转页链接，发给被控机用浏览器打开"))
                 .clicked()
             {
                 ui.ctx().copy_text(self.clip_page_url());
@@ -2983,7 +2993,7 @@ impl App {
         ui.label(RichText::new(slot).size(11.0).color(pal().dim));
         if !self.agent_online() {
             ui.label(
-                RichText::new("中文 / emoji 直发需要 kou-agent")
+                RichText::new(t("中文 / emoji 直发需要 kou-agent"))
                     .size(11.0)
                     .color(pal().dim),
             );
@@ -2992,7 +3002,7 @@ impl App {
 
     /// 设备：U 盘口（第三口）+ 被控机锁定键 + 读被控机信息
     fn menu_device(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("U 盘口").size(10.5).color(pal().dim));
+        ui.label(RichText::new(t("U 盘口")).size(10.5).color(pal().dim));
         let sw = self.shared.switch();
         let (txt, col) = match sw {
             Some(s) if !s.power => ("断开（悬空，不给电）".to_string(), pal().warn),
@@ -3011,7 +3021,7 @@ impl App {
                 egui::Label::new(RichText::new(format!("● {txt}")).size(11.5).color(col))
                     .sense(egui::Sense::click()),
             )
-            .on_hover_text("点一下向卡回读一次状态");
+            .on_hover_text(t("点一下向卡回读一次状态"));
         if resp.clicked() {
             if let Some(svc) = &self.service {
                 svc.query_switch();
@@ -3019,22 +3029,22 @@ impl App {
             self.toast("已回读 U 盘口状态", pal().accent);
         }
         if ui
-            .button("切到本机")
-            .on_hover_text("把卡上的 U 盘 / 设备接到这台电脑；拷完再切给被控机")
+            .button(t("切到本机"))
+            .on_hover_text(t("把卡上的 U 盘 / 设备接到这台电脑；拷完再切给被控机"))
             .clicked()
         {
             self.set_usb_switch(SWITCH_MASTER);
         }
         if ui
-            .button("切到被控机")
-            .on_hover_text("把卡上的 U 盘 / 设备接到被控机，它那边会弹出盘符")
+            .button(t("切到被控机"))
+            .on_hover_text(t("把卡上的 U 盘 / 设备接到被控机，它那边会弹出盘符"))
             .clicked()
         {
             self.set_usb_switch(SWITCH_TARGET);
         }
         if ui
-            .button("断开（悬空）")
-            .on_hover_text("两边都不接，也不供电")
+            .button(t("断开（悬空）"))
+            .on_hover_text(t("两边都不接，也不供电"))
             .clicked()
         {
             self.set_usb_switch(SWITCH_FLOAT);
@@ -3042,7 +3052,7 @@ impl App {
         ui.separator();
         let leds = self.shared.status();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("锁定键").size(10.5).color(pal().dim));
+            ui.label(RichText::new(t("锁定键")).size(10.5).color(pal().dim));
             match &leds {
                 Some(st) => {
                     Self::status_badge(ui, "NUM", st.num_lock());
@@ -3050,21 +3060,22 @@ impl App {
                     Self::status_badge(ui, "SCRL", st.scroll_lock());
                 }
                 None => {
-                    ui.label(RichText::new("— 未读到").size(11.0).color(pal().dim));
+                    ui.label(RichText::new(t("— 未读到")).size(11.0).color(pal().dim));
                 }
             }
         });
         ui.separator();
+        ui.menu_button(t("指示灯 ▸"), |ui| self.menu_led(ui));
         if ui
-            .button("复位 HID 卡")
-            .on_hover_text("键鼠彻底失灵（怎么按都没反应）时用：MCU 重启后自动重连")
+            .button(t("复位 HID 卡"))
+            .on_hover_text(t("键鼠彻底失灵（怎么按都没反应）时用：MCU 重启后自动重连"))
             .clicked()
         {
             self.reset_mcu();
         }
         let peers = self.shared.agent_info().map(|a| a.peers.len()).unwrap_or(0);
         if ui
-            .add_enabled(peers > 0, egui::Button::new("读取被控机信息"))
+            .add_enabled(peers > 0, egui::Button::new(t("读取被控机信息")))
             .on_hover_text(if peers > 0 {
                 "OS / 版本 / 已装语言 / MAC"
             } else {
@@ -3077,10 +3088,175 @@ impl App {
             }
         }
         ui.label(
-            RichText::new("验收：看 U 盘出现在哪台机器上")
+            RichText::new(t("验收：看 U 盘出现在哪台机器上"))
                 .size(10.0)
                 .color(pal().dim),
         );
+    }
+
+    /// 画面上浮一张上手提示（可关；关了写进 config，随时能从 ⚙ 打开）
+    fn tip_overlay(&mut self, ctx: &egui::Context) {
+        if !self.tip_open || self.immersive || self.fullscreen {
+            return;
+        }
+        let mut close = false;
+        let mut never = false;
+        egui::Area::new(egui::Id::new("kou-tips"))
+            .anchor(egui::Align2::LEFT_BOTTOM, [16.0, -34.0])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_max_width(330.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(t("上手三步"))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(pal().text),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button(t("×"))
+                                        .on_hover_text(t("收起（下次启动还会出来）"))
+                                        .clicked()
+                                    {
+                                        close = true;
+                                    }
+                                },
+                            );
+                        });
+                        for (i, line) in [
+                            t("1  顶栏「连接」——插上卡就能看到画面"),
+                            t("2  鼠标进画面即可控；⌘⇧P 暂停转发，本机键鼠就正常用了"),
+                            t("3  ⌘⇧F 全屏、⌘⇧S 截图、⌘⇧R 录制；设备 ▾ 里切 U 盘口"),
+                        ]
+                        .iter()
+                        .enumerate()
+                        {
+                            ui.label(
+                                RichText::new(*line)
+                                    .size(11.0)
+                                    .color(if i == 0 { pal().text } else { pal().dim }),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.small_button(t("知道了")).clicked() {
+                                close = true;
+                            }
+                            if ui
+                                .small_button(t("不再提示"))
+                                .on_hover_text(t("以后启动不再弹，可从 ⚙ 侧栏「启动时显示上手提示」打开"))
+                                .clicked()
+                            {
+                                never = true;
+                            }
+                        });
+                    });
+            });
+        if never {
+            self.config.show_tips = false;
+            self.save_config();
+            self.tip_open = false;
+        } else if close {
+            self.tip_open = false;
+        }
+    }
+
+    /// 指示灯：写 WS2812B 颜色（老固件手写可见，web 版固件自动状态色会覆盖）
+    fn menu_led(&mut self, ui: &mut egui::Ui) {
+        let auto = self.shared.status().map(|s| s.led_auto).unwrap_or(true);
+        ui.label(
+            RichText::new(if auto {
+                "固件当前：自动（状态色）"
+            } else {
+                "固件当前：手动"
+            })
+            .size(10.0)
+            .color(pal().dim),
+        );
+        const PRESETS: [(&str, [u8; 3]); 8] = [
+            ("关", [0, 0, 0]),
+            ("白", [255, 255, 255]),
+            ("暖", [255, 168, 72]),
+            ("红", [255, 0, 0]),
+            ("绿", [0, 255, 64]),
+            ("青", [0, 200, 255]),
+            ("蓝", [24, 96, 255]),
+            ("紫", [180, 0, 255]),
+        ];
+        ui.horizontal(|ui| {
+            for (name, rgb) in PRESETS {
+                let mut text = RichText::new(name).size(10.5);
+                if rgb == [0, 0, 0] {
+                    text = text.color(pal().dim);
+                }
+                if ui
+                    .add(egui::Button::new(text).min_size(egui::vec2(26.0, 20.0)))
+                    .on_hover_text(format!("写 RGB({},{},{})", rgb[0], rgb[1], rgb[2]))
+                    .clicked()
+                {
+                    self.write_led(rgb);
+                }
+            }
+        });
+        ui.separator();
+        let mut rgb = self.led_rgb;
+        let mut changed = false;
+        for (label, i) in [("R", 0usize), ("G", 1), ("B", 2)] {
+            let mut v = rgb[i] as i32;
+            if ui
+                .add(egui::Slider::new(&mut v, 0..=255).text(label))
+                .changed()
+            {
+                rgb[i] = v.clamp(0, 255) as u8;
+                changed = true;
+            }
+        }
+        self.led_rgb = rgb;
+        if changed {
+            // 拖动时实时下发，松手即停；报文很轻，不会挤占键鼠
+            self.write_led_silent(rgb);
+        }
+        ui.horizontal(|ui| {
+            if ui.button(t("写入")).clicked() {
+                self.write_led(rgb);
+            }
+            if ui
+                .button(t("预览色块"))
+                .on_hover_text(t("把当前 RGB 画成一个小色块，确认三个通道没搞反"))
+                .clicked()
+            {
+                self.toast(
+                    format!("RGB({},{},{})", rgb[0], rgb[1], rgb[2]),
+                    Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                );
+            }
+        });
+        ui.label(
+            RichText::new(t("本机 web 版固件自动模式会覆盖手写色，仅老固件可见"))
+                .size(9.5)
+                .color(pal().dim),
+        );
+    }
+
+    fn write_led(&mut self, rgb: [u8; 3]) {
+        self.led_rgb = rgb;
+        self.write_led_silent(rgb);
+        self.toast(
+            format!("指示灯 RGB({},{},{})", rgb[0], rgb[1], rgb[2]),
+            pal().accent,
+        );
+    }
+
+    fn write_led_silent(&self, rgb: [u8; 3]) {
+        if let Some(svc) = &self.service {
+            svc.send(rgb_packet(rgb[0], rgb[1], rgb[2]));
+        }
     }
 
     fn set_usb_switch(&mut self, sub: u8) {
@@ -3117,19 +3293,19 @@ impl App {
         let peers = ag.as_ref().map(|a| a.peers.len()).unwrap_or(0);
         let ready = peers > 0;
         if ui
-            .add_enabled(ready, egui::Button::new("聊天…"))
+            .add_enabled(ready, egui::Button::new(t("聊天…")))
             .clicked()
         {
             self.show_chat = true;
         }
         if ui
-            .add_enabled(ready, egui::Button::new("终端…"))
+            .add_enabled(ready, egui::Button::new(t("终端…")))
             .clicked()
         {
             self.show_term = true;
         }
         if ui
-            .add_enabled(ready, egui::Button::new("文件传输…"))
+            .add_enabled(ready, egui::Button::new(t("文件传输…")))
             .clicked()
         {
             self.show_files = true;
@@ -3139,7 +3315,7 @@ impl App {
         if let Some(a) = ag.as_ref() {
             if let Some(c) = a.chat.last() {
                 ui.separator();
-                ui.label(RichText::new("最近").size(10.0).color(pal().dim));
+                ui.label(RichText::new(t("最近")).size(10.0).color(pal().dim));
                 let who = if c.from_target { "被控机" } else { "我" };
                 ui.label(
                     RichText::new(format!("{who}：{}", c.text))
@@ -3151,23 +3327,23 @@ impl App {
         if !ready {
             ui.separator();
             ui.label(
-                RichText::new("被控机 agent 未连接")
+                RichText::new(t("被控机 agent 未连接"))
                     .size(10.5)
                     .color(pal().warn),
             );
             let cmd = self.agent_bootstrap_cmd();
             ui.horizontal(|ui| {
                 if ui
-                    .button("复制安装命令")
-                    .on_hover_text("复制一行 PowerShell 命令，在被控机里粘贴回车即可")
+                    .button(t("复制安装命令"))
+                    .on_hover_text(t("复制一行 PowerShell 命令，在被控机里粘贴回车即可"))
                     .clicked()
                 {
                     ui.ctx().copy_text(cmd.clone());
                     self.toast("安装命令已复制，到被控机里粘贴回车", pal().accent);
                 }
                 if ui
-                    .button("直接敲过去")
-                    .on_hover_text("把这条命令逐字打进被控机（需要先点一下被控机的 PowerShell 窗口）")
+                    .button(t("直接敲过去"))
+                    .on_hover_text(t("把这条命令逐字打进被控机（需要先点一下被控机的 PowerShell 窗口）"))
                     .clicked()
                 {
                     self.type_text_hid(cmd.clone(), true);
@@ -3197,26 +3373,60 @@ impl App {
         };
         if ui
             .add_enabled(self.video.is_some(), btn)
-            .on_hover_text("录制成 MP4（⌘⇧R）")
+            .on_hover_text(t("录制成 MP4（⌘⇧R）"))
             .clicked()
         {
             self.toggle_recording();
         }
         if ui
-            .add_enabled(self.video.is_some(), egui::Button::new("截图  ⌘⇧S"))
-            .on_hover_text("截当前画面存 PNG（⌘⇧S）")
+            .add_enabled(self.video.is_some(), egui::Button::new(t("截图  ⌘⇧S")))
+            .on_hover_text(t("截当前画面存 PNG（⌘⇧S）"))
             .clicked()
         {
             self.take_shot();
         }
         ui.separator();
-        ui.menu_button("录制参数 ▸", |ui| {
+        ui.menu_button(t("录制质量 ▸"), |ui| {
+            const PRESETS: [(&str, &str, u32, u32); 3] = [
+                ("高质量", "high", 60, 30),
+                ("标准", "standard", 30, 12),
+                ("省空间", "small", 30, 6),
+            ];
+            for (name, key, fps, mbps) in PRESETS {
+                let on = self.config.record_quality == key;
+                let text = format!("{}{}", if on { "● " } else { "   " }, name);
+                if ui
+                    .add(egui::Button::new(text).selected(on))
+                    .on_hover_text(format!("{fps} fps · {mbps} Mbps"))
+                    .clicked()
+                {
+                    self.config.record_quality = key.into();
+                    self.config.record_fps = fps;
+                    self.config.record_mbps = mbps;
+                    dirty = true;
+                    self.toast(format!("录制质量 {name}：{fps} fps · {mbps} Mbps"), pal().accent);
+                    ui.close();
+                }
+            }
+            let custom = self.config.record_quality == "custom";
+            ui.label(
+                RichText::new(if custom {
+                    "当前：自定义（滑块调过）"
+                } else {
+                    "选档会同时改帧率和码率"
+                })
+                .size(9.5)
+                .color(pal().dim),
+            );
+        });
+        ui.menu_button(t("录制参数 ▸"), |ui| {
             let mut fps = self.config.record_fps as i32;
             if ui
-                .add(egui::Slider::new(&mut fps, 10..=60).suffix(" fps").text("帧率"))
+                .add(egui::Slider::new(&mut fps, 10..=60).suffix(" fps").text(t("帧率")))
                 .changed()
             {
                 self.config.record_fps = fps.clamp(10, 60) as u32;
+                self.config.record_quality = "custom".into();
                 dirty = true;
             }
             let mut mbps = self.config.record_mbps as i32;
@@ -3224,11 +3434,12 @@ impl App {
                 .add(
                     egui::Slider::new(&mut mbps, 2..=50)
                         .suffix(" Mbps")
-                        .text("码率"),
+                        .text(t("码率")),
                 )
                 .changed()
             {
                 self.config.record_mbps = mbps.clamp(2, 50) as u32;
+                self.config.record_quality = "custom".into();
                 dirty = true;
             }
             if ui
@@ -3240,8 +3451,8 @@ impl App {
         });
         ui.separator();
         if ui
-            .button("打开保存目录")
-            .on_hover_text("在访达里打开录制 / 截图所在目录")
+            .button(t("打开保存目录"))
+            .on_hover_text(t("在访达里打开录制 / 截图所在目录"))
             .clicked()
         {
             let dir = self.config.record_dir.clone();
@@ -3302,7 +3513,7 @@ impl App {
                                 .desired_width(300.0),
                         );
                         let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if (ui.button("发送").clicked() || enter) && !self.chat_input.trim().is_empty() {
+                        if (ui.button(t("发送")).clicked() || enter) && !self.chat_input.trim().is_empty() {
                             let text = self.chat_input.trim().to_string();
                             if let Some(service) = &self.service {
                                 service.agent_more(serde_json::json!({"cmd": "agent", "action": "chat", "text": text}));
@@ -3326,8 +3537,8 @@ impl App {
                 .default_size([620.0, 420.0])
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("在被控机上执行命令").size(11.0).color(pal().dim));
-                        if ui.small_button("清空").clicked() {
+                        ui.label(RichText::new(t("在被控机上执行命令")).size(11.0).color(pal().dim));
+                        if ui.small_button(t("清空")).clicked() {
                             if let Some(service) = &self.service {
                                 service.agent_more(serde_json::json!({"cmd": "agent", "action": "shell_clear"}));
                             }
@@ -3371,7 +3582,7 @@ impl App {
                                 .font(egui::TextStyle::Monospace),
                         );
                         let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if (ui.add_enabled(ready, egui::Button::new("执行")).clicked() || enter)
+                        if (ui.add_enabled(ready, egui::Button::new(t("执行"))).clicked() || enter)
                             && !self.shell_input.trim().is_empty()
                         {
                             let cmd = self.shell_input.trim().to_string();
@@ -3444,13 +3655,13 @@ impl App {
                     text.push_str("\n继续发送会覆盖它们。");
                     ui.label(RichText::new(text).size(11.0).color(pal().text));
                     ui.horizontal(|ui| {
-                        if ui.button("覆盖发送").clicked() {
+                        if ui.button(t("覆盖发送")).clicked() {
                             go = true;
                         }
-                        if ui.button("以后不再提醒").clicked() {
+                        if ui.button(t("以后不再提醒")).clicked() {
                             never = true;
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(t("取消")).clicked() {
                             no = true;
                         }
                     });
@@ -3583,7 +3794,7 @@ impl App {
                     );
                     if loopback {
                         ui.label(
-                            RichText::new("回环地址＝主控本机，不是画面里的那台机器")
+                            RichText::new(t("回环地址＝主控本机，不是画面里的那台机器"))
                                 .size(9.5)
                                 .color(pal().warn),
                         );
@@ -3592,7 +3803,7 @@ impl App {
             }
             None => {
                 ui.label(
-                    RichText::new("文件通道：未连上 agent（被控机上要先跑 kou-agent）")
+                    RichText::new(t("文件通道：未连上 agent（被控机上要先跑 kou-agent）"))
                         .size(9.5)
                         .color(pal().warn),
                 );
@@ -3603,14 +3814,14 @@ impl App {
             // —— 左：本机 ——
             let ui = &mut cols[0];
             ui.horizontal(|ui| {
-                ui.label(RichText::new("本机").size(11.0).color(pal().text).strong());
+                ui.label(RichText::new(t("本机")).size(11.0).color(pal().text).strong());
                 let parent = parent_of(&lpath);
-                if ui.add_enabled(parent.is_some(), egui::Button::new("上级")).clicked() {
+                if ui.add_enabled(parent.is_some(), egui::Button::new(t("上级"))).clicked() {
                     if let Some(p) = parent {
                         go_local = Some(p);
                     }
                 }
-                if ui.button("刷新").clicked() {
+                if ui.button(t("刷新")).clicked() {
                     refresh_local = true;
                 }
             });
@@ -3621,7 +3832,7 @@ impl App {
                         .hint_text("搜索文件名…")
                         .desired_width(140.0),
                 );
-                if !lfilter.is_empty() && ui.small_button("×").clicked() {
+                if !lfilter.is_empty() && ui.small_button(t("×")).clicked() {
                     lfilter.clear();
                 }
             });
@@ -3657,7 +3868,7 @@ impl App {
                         }
                     }
                     if !lq.is_empty() && !lentries.iter().any(|(n, _, _)| n.to_lowercase().contains(&lq)) {
-                        ui.label(RichText::new("没有匹配项").size(10.0).color(pal().dim));
+                        ui.label(RichText::new(t("没有匹配项")).size(10.0).color(pal().dim));
                     }
                 });
             ui.horizontal(|ui| {
@@ -3666,17 +3877,17 @@ impl App {
                     .map(|n| lentries.iter().any(|(e, d, _)| e == n && !d))
                     .unwrap_or(false);
                 if ui
-                    .add_enabled(ready && sel_is_file, egui::Button::new("发送 →"))
+                    .add_enabled(ready && sel_is_file, egui::Button::new(t("发送 →")))
                     .clicked()
                 {
                     if let Some(n) = &lsel {
                         send_one = Some(n.clone());
                     }
                 }
-                if ui.button("选择文件…").clicked() {
+                if ui.button(t("选择文件…")).clicked() {
                     pick_files = true;
                 }
-                if ui.button("选文件夹…").clicked() {
+                if ui.button(t("选文件夹…")).clicked() {
                     pick_dir = true;
                 }
             });
@@ -3684,14 +3895,14 @@ impl App {
             // —— 右：被控机 ——
             let ui = &mut cols[1];
             ui.horizontal(|ui| {
-                ui.label(RichText::new("被控机").size(11.0).color(pal().text).strong());
+                ui.label(RichText::new(t("被控机")).size(11.0).color(pal().text).strong());
                 let parent = self_parent(&rpath);
-                if ui.add_enabled(parent.is_some(), egui::Button::new("上级")).clicked() {
+                if ui.add_enabled(parent.is_some(), egui::Button::new(t("上级"))).clicked() {
                     if let Some(p) = parent {
                         go_remote = Some(p);
                     }
                 }
-                if ui.button("刷新").clicked() {
+                if ui.button(t("刷新")).clicked() {
                     go_remote = Some(rpath.clone());
                 }
             });
@@ -3702,7 +3913,7 @@ impl App {
                         .hint_text("搜索文件名…")
                         .desired_width(140.0),
                 );
-                if !rfilter.is_empty() && ui.small_button("×").clicked() {
+                if !rfilter.is_empty() && ui.small_button(t("×")).clicked() {
                     rfilter.clear();
                 }
             });
@@ -3716,7 +3927,7 @@ impl App {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if rentries.is_empty() && rerr.is_none() {
-                        ui.label(RichText::new("空目录（或还没连上被控机）").size(10.0).color(pal().dim));
+                        ui.label(RichText::new(t("空目录（或还没连上被控机）")).size(10.0).color(pal().dim));
                     }
                     for ent in &rentries {
                         if !rq.is_empty() && !ent.name.to_lowercase().contains(&rq) {
@@ -3744,7 +3955,7 @@ impl App {
                         }
                     }
                     if !rq.is_empty() && !rentries.iter().any(|e| e.name.to_lowercase().contains(&rq)) {
-                        ui.label(RichText::new("没有匹配项").size(10.0).color(pal().dim));
+                        ui.label(RichText::new(t("没有匹配项")).size(10.0).color(pal().dim));
                     }
                 });
             ui.horizontal(|ui| {
@@ -3754,20 +3965,20 @@ impl App {
                     .map(|n| rentries.iter().any(|e| &e.name == n && e.dir))
                     .unwrap_or(false);
                 if ui
-                    .add_enabled(ready && sel.is_some() && !is_dir, egui::Button::new("← 取回"))
+                    .add_enabled(ready && sel.is_some() && !is_dir, egui::Button::new(t("← 取回")))
                     .clicked()
                 {
                     take_one = sel.clone();
                 }
                 if ui
-                    .add_enabled(ready && sel.is_some(), egui::Button::new("删除"))
-                    .on_hover_text("文件直接删；目录只能删空的")
+                    .add_enabled(ready && sel.is_some(), egui::Button::new(t("删除")))
+                    .on_hover_text(t("文件直接删；目录只能删空的"))
                     .clicked()
                 {
                     del_one = sel.clone();
                 }
                 if ui
-                    .add_enabled(ready && sel.is_some(), egui::Button::new("改名"))
+                    .add_enabled(ready && sel.is_some(), egui::Button::new(t("改名")))
                     .clicked()
                 {
                     rename_start = sel.clone();
@@ -3784,10 +3995,10 @@ impl App {
                         .desired_width(180.0)
                         .hint_text("新名字"),
                 );
-                if ui.button("确定").clicked() {
+                if ui.button(t("确定")).clicked() {
                     rename_ok = true;
                 }
-                if ui.button("取消").clicked() {
+                if ui.button(t("取消")).clicked() {
                     rename_cancel = true;
                 }
             });
@@ -3802,7 +4013,7 @@ impl App {
             );
             let name = newdir.trim().to_string();
             if ui
-                .add_enabled(ready && !name.is_empty(), egui::Button::new("新建"))
+                .add_enabled(ready && !name.is_empty(), egui::Button::new(t("新建")))
                 .clicked()
             {
                 mkdir = Some(name);
@@ -3812,10 +4023,10 @@ impl App {
         // —— 待发清单 ——
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("待发").size(11.0).color(pal().text).strong());
+            ui.label(RichText::new(t("待发")).size(11.0).color(pal().text).strong());
             if self.fs_pending.is_empty() {
                 ui.label(
-                    RichText::new("把文件拖进窗口，或点左边「选择文件…」")
+                    RichText::new(t("把文件拖进窗口，或点左边「选择文件…」"))
                         .size(10.0)
                         .color(pal().dim),
                 );
@@ -3831,10 +4042,10 @@ impl App {
                         .size(10.5)
                         .color(pal().text),
                 );
-                if ui.add_enabled(ready, egui::Button::new("发送全部 →")).clicked() {
+                if ui.add_enabled(ready, egui::Button::new(t("发送全部 →"))).clicked() {
                     send_pending = true;
                 }
-                if ui.button("清空").clicked() {
+                if ui.button(t("清空")).clicked() {
                     clear_pending = true;
                 }
             }
@@ -3862,7 +4073,7 @@ impl App {
         if !self.fs_jobs.is_empty() {
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label(RichText::new("传输").size(11.0).color(pal().text).strong());
+                ui.label(RichText::new(t("传输")).size(11.0).color(pal().text).strong());
                 if !self.fs_queue.is_empty() {
                     ui.label(
                         RichText::new(format!("排队 {}", self.fs_queue.len()))
@@ -3870,7 +4081,7 @@ impl App {
                             .color(pal().dim),
                     );
                 }
-                if ui.small_button("清除已完成").clicked() {
+                if ui.small_button(t("清除已完成")).clicked() {
                     clear_jobs = true;
                 }
             });
@@ -3911,7 +4122,7 @@ impl App {
                                     .text(RichText::new(label).size(9.5).color(color)),
                             );
                             if matches!(j.state, JobState::Running | JobState::Probing)
-                                && ui.small_button("取消").clicked()
+                                && ui.small_button(t("取消")).clicked()
                             {
                                 cancel_job = Some(j.id);
                             }
@@ -3939,14 +4150,14 @@ impl App {
                         .size(10.5)
                         .color(pal().accent),
                 );
-                if ui.button("另存为…").clicked() {
+                if ui.button(t("另存为…")).clicked() {
                     save_file = Some(name.clone());
                 }
             });
         }
 
         ui.label(
-            RichText::new("被控机 agent 需要 --allow-fs 才能浏览目录和收发文件；拖动本机文件到窗口可直接入队")
+            RichText::new(t("被控机 agent 需要 --allow-fs 才能浏览目录和收发文件；拖动本机文件到窗口可直接入队"))
                 .size(9.5)
                 .color(pal().dim),
         );
@@ -4448,7 +4659,7 @@ impl App {
         if resp.changed() {
             self.save_config();
         }
-        ui.label(RichText::new("存在本地配置里").size(11.0).color(pal().dim));
+        ui.label(RichText::new(t("存在本地配置里")).size(11.0).color(pal().dim));
     }
     /// 底部状态条：一眼看到画面参数、发包量、录制时长。
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -4463,9 +4674,13 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     let connected = self.connected() && self.shared.is_connected();
-                    let (c, t) = if connected { (pal().accent, "链路正常") } else { (pal().bad, "未连接") };
+                    let (c, link_txt) = if connected {
+                        (pal().accent, t("链路正常"))
+                    } else {
+                        (pal().bad, t("未连接"))
+                    };
                     ui.label(RichText::new("●").size(9.0).color(c));
-                    ui.label(RichText::new(t).size(11.0).color(c));
+                    ui.label(RichText::new(link_txt).size(11.0).color(c));
 
                     let (w, h, fps, frames) = match &self.video {
                         Some(link) => {
@@ -4492,7 +4707,7 @@ impl App {
                                 .color(pal().dim),
                         );
                     } else {
-                        ui.label(RichText::new("画面未开播").size(11.0).color(pal().dim));
+                        ui.label(RichText::new(t("画面未开播")).size(11.0).color(pal().dim));
                     }
                     if self.is_recording() {
                         ui.label(
@@ -4529,8 +4744,8 @@ impl App {
             .exact_size(150.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("调试日志").size(12.0).color(pal().dim));
-                    if ui.small_button("清空").clicked() {
+                    ui.label(RichText::new(t("调试日志")).size(12.0).color(pal().dim));
+                    if ui.small_button(t("清空")).clicked() {
                         if let Ok(mut log) = self.shared.log.lock() {
                             log.clear();
                         }
@@ -4568,14 +4783,14 @@ impl App {
                 ui.set_max_width(330.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .small_button("×")
-                        .on_hover_text("收起侧栏（⌘B 也可以）")
+                        .small_button(t("×"))
+                        .on_hover_text(t("收起侧栏（⌘B 也可以）"))
                         .clicked()
                     {
                         self.config.show_side = false;
                         self.save_config();
                     }
-                    ui.label(RichText::new("设置").size(12.0).color(pal().text).strong());
+                    ui.label(RichText::new(t("设置")).size(12.0).color(pal().text).strong());
                 });
                 ui.separator();
                 egui::ScrollArea::vertical()
@@ -4589,7 +4804,7 @@ impl App {
     fn side_contents(&mut self, ui: &mut egui::Ui, _window: &Window) {
         Self::section(ui, "外观");
         ui.horizontal(|ui| {
-            ui.label(RichText::new("主题").size(11.0).color(pal().dim));
+            ui.label(RichText::new(t("主题")).size(11.0).color(pal().dim));
             for (key, label) in [("auto", "跟随系统"), ("dark", "深色"), ("light", "浅色")] {
                 let on = self.config.theme == key;
                 if ui.selectable_label(on, label).clicked() && !on {
@@ -4607,10 +4822,34 @@ impl App {
             .size(10.5)
             .color(pal().dim),
         );
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("语言").size(11.0).color(pal().dim));
+            for (key, label) in [("zh", "中文"), ("en", "English")] {
+                let on = self.config.lang == key;
+                if ui.selectable_label(on, label).clicked() && !on {
+                    self.config.lang = key.to_string();
+                    crate::i18n::set_lang(key);
+                    self.save_config();
+                }
+            }
+        });
+        ui.label(
+            RichText::new("菜单与主框架已双语；弹窗、侧栏细节仍先保持中文")
+                .size(10.0)
+                .color(pal().dim),
+        );
 
         Self::section(ui, "启动与画面");
-        ui.checkbox(&mut self.show_log, "显示调试日志");
-        ui.checkbox(&mut self.auto_connect, "自动连接 / 断线重连");
+        ui.checkbox(&mut self.show_log, t("显示调试日志"));
+        if ui
+            .checkbox(&mut self.config.show_tips, "启动时显示上手提示")
+            .on_hover_text(t("画面上那三行提示卡片；关掉后想再看得来这里重新勾"))
+            .changed()
+        {
+            self.tip_open = self.config.show_tips;
+            self.save_config();
+        }
+        ui.checkbox(&mut self.auto_connect, t("自动连接 / 断线重连"));
         if ui
             .checkbox(&mut self.config.auto_video, "启动后自动开播")
             .changed()
@@ -4618,7 +4857,7 @@ impl App {
             self.save_config();
         }
         ui.horizontal(|ui| {
-            ui.label(RichText::new("浮层顶栏停留").size(11.0).color(pal().dim));
+            ui.label(RichText::new(t("浮层顶栏停留")).size(11.0).color(pal().dim));
             let mut ms = self.config.fs_bar_hide_ms;
             if ui
                 .add(
@@ -4627,7 +4866,7 @@ impl App {
                         .range(0..=5000)
                         .suffix(" ms"),
                 )
-                .on_hover_text("全屏时鼠标离开顶部后，顶栏还停留多久（嫌收太快就调大）")
+                .on_hover_text(t("全屏时鼠标离开顶部后，顶栏还停留多久（嫌收太快就调大）"))
                 .changed()
             {
                 self.config.fs_bar_hide_ms = ms.min(5000);
@@ -4638,7 +4877,7 @@ impl App {
         // 采集分辨率：采集卡最高 1920x1080（没有 4K）。被控机分辨率低时选 720p
         // 能省一半带宽与解码开销；改完由持卡的一方重开采集。
         ui.horizontal(|ui| {
-            ui.label(RichText::new("采集分辨率").size(11.0).color(pal().dim));
+            ui.label(RichText::new(t("采集分辨率")).size(11.0).color(pal().dim));
             let cur = self.config.cam_res.clone();
             let text = cur.clone().unwrap_or_else(|| "自动（最高档）".into());
             let mut pick: Option<Option<String>> = None;
@@ -4668,7 +4907,7 @@ impl App {
             }
         });
         ui.label(
-            RichText::new("实际生效格式见下方统计；采集卡上限 1080p，选高于被控机分辨率没有收益")
+            RichText::new(t("实际生效格式见下方统计；采集卡上限 1080p，选高于被控机分辨率没有收益"))
                 .size(10.0)
                 .color(pal().dim),
         );
@@ -4693,7 +4932,7 @@ impl App {
         // 采集设备：换采集源属于"设置"，不是高频操作。
         // ★ = 疑似采集卡（MS2131/HDMI 采集），选完点「应用」才会真的切过去。
         ui.horizontal(|ui| {
-            ui.label(RichText::new("采集设备").size(11.0).color(pal().dim));
+            ui.label(RichText::new(t("采集设备")).size(11.0).color(pal().dim));
             let cam_text = self
                 .cameras
                 .get(self.cam_sel)
@@ -4719,27 +4958,27 @@ impl App {
                 .then(|| self.cameras.get(self.cam_sel).map(|c| c.display()))
                 .flatten();
             if ui
-                .small_button("应用")
-                .on_hover_text("切到这台设备（会先放掉旧相机再重开，画面短暂闪断）")
+                .small_button(t("应用"))
+                .on_hover_text(t("切到这台设备（会先放掉旧相机再重开，画面短暂闪断）"))
                 .clicked()
             {
                 self.apply_camera(picked.clone());
             }
             if ui
-                .small_button("自动")
-                .on_hover_text("不记设备，每次启动自动挑采集卡（优先 MS2131/HDMI 采集）")
+                .small_button(t("自动"))
+                .on_hover_text(t("不记设备，每次启动自动挑采集卡（优先 MS2131/HDMI 采集）"))
                 .clicked()
             {
                 self.apply_camera(None);
             }
-            if ui.small_button("刷新").clicked() {
+            if ui.small_button(t("刷新")).clicked() {
                 self.refresh_cameras();
             }
             if self.video.is_some() {
-                if ui.small_button("停止").clicked() {
+                if ui.small_button(t("停止")).clicked() {
                     self.stop_video();
                 }
-            } else if ui.small_button("开播").clicked() {
+            } else if ui.small_button(t("开播")).clicked() {
                 self.start_video();
             }
         });
@@ -4751,7 +4990,7 @@ impl App {
 
         Self::section(ui, "保存位置");
         ui.label(
-            RichText::new("截图与录制的参数在顶部「录制 ▾」里调")
+            RichText::new(t("截图与录制的参数在顶部「录制 ▾」里调"))
                 .size(10.0)
                 .color(pal().dim),
         );
@@ -4766,7 +5005,7 @@ impl App {
                         .size(11.0)
                         .monospace(),
                 );
-                if ui.small_button("更改").clicked() {
+                if ui.small_button(t("更改")).clicked() {
                     self.pick_and_set(which);
                 }
             });
@@ -4774,13 +5013,13 @@ impl App {
 
         Self::section(ui, "声音（被控机 → 本机）");
         let mut audio_on = self.config.audio_enabled;
-        if ui.checkbox(&mut audio_on, "播放被控机声音").changed() {
+        if ui.checkbox(&mut audio_on, t("播放被控机声音")).changed() {
             self.config.audio_enabled = audio_on;
             self.save_config();
         }
         match (self.audio.is_some(), self.audio_level()) {
             (false, _) => {
-                ui.label(RichText::new("音频未启动").size(11.0).color(pal().dim));
+                ui.label(RichText::new(t("音频未启动")).size(11.0).color(pal().dim));
             }
             (true, Some(level)) => {
                 let db = if level <= 0.0001 {
@@ -4812,8 +5051,8 @@ impl App {
             let info = ag.as_ref().map(|a| a.target.clone()).unwrap_or_default();
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(ready, egui::Button::new("读取信息").small())
-                    .on_hover_text("问被控机要 OS / 版本 / 输入法 / MAC，顺便诊断敲不出中文的问题")
+                    .add_enabled(ready, egui::Button::new(t("读取信息")).small())
+                    .on_hover_text(t("问被控机要 OS / 版本 / 输入法 / MAC，顺便诊断敲不出中文的问题"))
                     .clicked()
                 {
                     if let Some(service) = &self.service {
@@ -4844,14 +5083,14 @@ impl App {
                     });
                 }
             } else if ready {
-                ui.label(RichText::new("点「读取信息」问一下被控机").size(10.0).color(pal().dim));
+                ui.label(RichText::new(t("点「读取信息」问一下被控机")).size(10.0).color(pal().dim));
             }
         }
 
         Self::section(ui, "软键盘");
-        ui.label(RichText::new("修饰键").size(10.0).color(pal().dim));
+        ui.label(RichText::new(t("修饰键")).size(10.0).color(pal().dim));
         ui.label(
-            RichText::new("Ctrl/Alt/Shift/Cmd 是开关式，点一下按下，再点一下松开")
+            RichText::new(t("Ctrl/Alt/Shift/Cmd 是开关式，点一下按下，再点一下松开"))
                 .size(10.5)
                 .color(pal().dim),
         );
@@ -4878,7 +5117,7 @@ impl App {
             });
 
         ui.add_space(3.0);
-        ui.label(RichText::new("功能键").size(10.0).color(pal().dim));
+        ui.label(RichText::new(t("功能键")).size(10.0).color(pal().dim));
         egui::Grid::new("soft_fkeys")
             .num_columns(6)
             .spacing([6.0, 4.0])
@@ -4911,7 +5150,7 @@ impl App {
             });
 
         ui.add_space(3.0);
-        ui.label(RichText::new("编辑与导航").size(10.0).color(pal().dim));
+        ui.label(RichText::new(t("编辑与导航")).size(10.0).color(pal().dim));
         egui::Grid::new("soft_edit")
             .num_columns(4)
             .spacing([6.0, 4.0])
@@ -4953,7 +5192,7 @@ impl App {
 
         ui.add_space(3.0);
         if ui
-            .add_sized([ui.available_width(), 26.0], egui::Button::new("Ctrl+Alt+Del（安全选项）"))
+            .add_sized([ui.available_width(), 26.0], egui::Button::new(t("Ctrl+Alt+Del（安全选项）")))
             .clicked()
         {
             if let Some(service) = &self.service {
@@ -4964,7 +5203,7 @@ impl App {
 
         Self::section(ui, "快捷键库");
         ui.label(
-            RichText::new("点名字直接发给被控机；× 删除。组合键写法：ctrl+alt+del、win+r")
+            RichText::new(t("点名字直接发给被控机；× 删除。组合键写法：ctrl+alt+del、win+r"))
                 .size(10.0)
                 .color(pal().dim),
         );
@@ -4981,7 +5220,7 @@ impl App {
                 {
                     sc_fire = Some(i);
                 }
-                if ui.small_button("×").on_hover_text("删除这条").clicked() {
+                if ui.small_button(t("×")).on_hover_text(t("删除这条")).clicked() {
                     sc_remove = Some(i);
                 }
             });
@@ -5007,7 +5246,7 @@ impl App {
                     .hint_text("ctrl+shift+esc")
                     .desired_width(w),
             );
-            if ui.button("添加").clicked() {
+            if ui.button(t("添加")).clicked() {
                 let expr = self.sc_combo.trim().to_string();
                 if expr.is_empty() {
                     self.toast("先写一个组合键，比如 ctrl+shift+esc", pal().warn);
@@ -5058,7 +5297,7 @@ impl App {
         }
         if self.config.web_enabled {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("端口").size(11.0).color(pal().dim));
+                ui.label(RichText::new(t("端口")).size(11.0).color(pal().dim));
                 let mut port = self.config.web_port as i32;
                 let r = ui.add(egui::DragValue::new(&mut port).range(1024..=65535).speed(1.0));
                 if r.has_focus() {
@@ -5076,7 +5315,7 @@ impl App {
             let mut lan = self.config.web_allow_lan;
             if ui
                 .checkbox(&mut lan, "允许局域网 / 远程访问")
-                .on_hover_text("关闭时只绑 127.0.0.1；开启后局域网内任何拿到链接的人都能操作这台机器")
+                .on_hover_text(t("关闭时只绑 127.0.0.1；开启后局域网内任何拿到链接的人都能操作这台机器"))
                 .changed()
             {
                 self.config.web_allow_lan = lan;
@@ -5091,11 +5330,11 @@ impl App {
                 Some(w) if w.on => {
                     ui.horizontal(|ui| {
                         Self::status_badge(ui, if w.on { "监听中" } else { "未开启" }, true);
-                        if ui.small_button("复制链接").clicked() {
+                        if ui.small_button(t("复制链接")).clicked() {
                             ui.ctx().copy_text(w.url.clone());
                             self.toast("链接已复制", pal().accent);
                         }
-                        if ui.small_button("打开").clicked() {
+                        if ui.small_button(t("打开")).clicked() {
                             let _ = std::process::Command::new("open").arg(&w.url).spawn();
                         }
                     });
@@ -5116,11 +5355,11 @@ impl App {
                     );
                 }
                 Some(w) => {
-                    ui.label(RichText::new("未监听").size(11.0).color(pal().warn));
+                    ui.label(RichText::new(t("未监听")).size(11.0).color(pal().warn));
                     if let Some(e) = &w.error {
                         ui.label(RichText::new(short(e, 120)).size(10.5).color(pal().bad));
                         ui.label(
-                            RichText::new("端口被占用？换个端口再试")
+                            RichText::new(t("端口被占用？换个端口再试"))
                                 .size(10.5)
                                 .color(pal().dim),
                         );
@@ -5128,14 +5367,14 @@ impl App {
                 }
                 None => {
                     ui.label(
-                        RichText::new("核心服务未回报（单机模式或刚启动）")
+                        RichText::new(t("核心服务未回报（单机模式或刚启动）"))
                             .size(10.5)
                             .color(pal().dim),
                     );
                 }
             }
             ui.horizontal(|ui| {
-                if ui.small_button("重新生成 token").clicked() {
+                if ui.small_button(t("重新生成 token")).clicked() {
                     self.config.web_token = crate::config::gen_token();
                     self.save_config();
                     self.apply_web();
@@ -5143,17 +5382,17 @@ impl App {
                 }
             });
             ui.label(
-                RichText::new("关掉桌面窗口后浏览器仍可用；token 就是唯一凭证")
+                RichText::new(t("关掉桌面窗口后浏览器仍可用；token 就是唯一凭证"))
                     .size(10.0)
                     .color(pal().dim),
             );
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("各网卡地址").size(11.0).color(pal().dim));
+                ui.label(RichText::new(t("各网卡地址")).size(11.0).color(pal().dim));
                 let busy = self.net_probing.load(Ordering::Relaxed);
                 if ui
-                    .add_enabled(!busy, egui::Button::new(RichText::new("自检").size(11.0)))
+                    .add_enabled(!busy, egui::Button::new(RichText::new(t("自检")).size(11.0)))
                     .on_hover_text(
                         "逐个地址真连一次网页服务。VPN 隧道地址（utun/tun）在本机自己连自己\
                          常常握手成功却拿不到响应——那就换物理网卡地址，或从对端机器访问",
@@ -5171,10 +5410,10 @@ impl App {
                 let mut copy = false;
                 let mut open = false;
                 ui.horizontal(|ui| {
-                    if ui.small_button("复制").clicked() {
+                    if ui.small_button(t("复制")).clicked() {
                         copy = true;
                     }
-                    if ui.small_button("打开").clicked() {
+                    if ui.small_button(t("打开")).clicked() {
                         open = true;
                     }
                     ui.label(
@@ -5204,7 +5443,7 @@ impl App {
 
         Self::section(ui, "AI 助手（MCP）");
         ui.label(
-            RichText::new("支持 MCP 的 AI 客户端粘上这段配置，就能直接看画面、按键、点鼠标、切 USB、截图。")
+            RichText::new(t("支持 MCP 的 AI 客户端粘上这段配置，就能直接看画面、按键、点鼠标、切 USB、截图。"))
                 .size(10.5)
                 .color(pal().dim),
         );
@@ -5225,10 +5464,10 @@ impl App {
         let mut copy_cfg = false;
         let mut export_cfg = false;
         ui.horizontal(|ui| {
-            if ui.small_button("复制配置").clicked() {
+            if ui.small_button(t("复制配置")).clicked() {
                 copy_cfg = true;
             }
-            if ui.small_button("导出到文件").clicked() {
+            if ui.small_button(t("导出到文件")).clicked() {
                 export_cfg = true;
             }
         });
@@ -5247,14 +5486,14 @@ impl App {
             }
         }
         ui.label(
-            RichText::new("GUI / 网页 / MCP 三个入口可以同时开，键鼠由核心服务统一发，不会互相抢设备")
+            RichText::new(t("GUI / 网页 / MCP 三个入口可以同时开，键鼠由核心服务统一发，不会互相抢设备"))
                 .size(10.0)
                 .color(pal().dim),
         );
 
         Self::section(ui, "指针校准");
         ui.label(
-            RichText::new("点不准时用：整体平移绝对坐标（占画面宽高的百分比）")
+            RichText::new(t("点不准时用：整体平移绝对坐标（占画面宽高的百分比）"))
                 .size(10.0)
                 .color(pal().dim),
         );
@@ -5282,8 +5521,8 @@ impl App {
             });
         }
         if ui
-            .small_button("归零")
-            .on_hover_text("两个方向都回到 0（不校正）")
+            .small_button(t("归零"))
+            .on_hover_text(t("两个方向都回到 0（不校正）"))
             .clicked()
         {
             self.config.cursor_offset_x = 0.0;
@@ -5293,12 +5532,12 @@ impl App {
 
         ui.add_space(6.0);
         Self::section(ui, "锁定与电源");
-        ui.checkbox(&mut self.config.auto_lock, "断开时锁定被控机（Win+L）");
-        if ui.button("立即锁定（Win+L）").clicked() {
+        ui.checkbox(&mut self.config.auto_lock, t("断开时锁定被控机（Win+L）"));
+        if ui.button(t("立即锁定（Win+L）")).clicked() {
             self.send_lock();
         }
         ui.horizontal(|ui| {
-            ui.label("被控机密码");
+            ui.label(t("被控机密码"));
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.config.host_password)
                     .password(true)
@@ -5310,17 +5549,17 @@ impl App {
             if r.changed() {
                 self.save_config();
             }
-            if ui.button("输入").on_hover_text("逐字敲进被控机并回车").clicked() {
+            if ui.button(t("输入")).on_hover_text(t("逐字敲进被控机并回车")).clicked() {
                 self.send_host_password();
             }
         });
         ui.small("密码存在本地配置里（明文），只用于 HID 逐字输入，不进剪贴板");
         ui.horizontal(|ui| {
-            if ui.button("重启被控机…").clicked() {
+            if ui.button(t("重启被控机…")).clicked() {
                 self.request_confirm(Confirm::Restart);
             }
             if ui
-                .add(egui::Button::new(RichText::new("关闭被控机…").color(pal().bad)))
+                .add(egui::Button::new(RichText::new(t("关闭被控机…")).color(pal().bad)))
                 .clicked()
             {
                 self.request_confirm(Confirm::Shutdown);
