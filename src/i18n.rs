@@ -195,6 +195,22 @@ fn english(zh: &str) -> Option<&'static str> {
         "松开所有修饰键" => "Release all modifiers",
         "按键卡住 / 大写锁死时点一次" => "Click once when a key or Caps Lock sticks",
         "清除卡住的键" => "Clear stuck keys",
+        // —— 粘贴板 ——
+        "粘贴板…" => "Paste board…",
+        "粘贴板" => "Paste board",
+        "多行编辑 + 进度条 + 随时停止（长文本 / 代码片段用这个）" => {
+            "Multi-line editor, progress bar, stop anytime (for long text / snippets)"
+        }
+        "敲进被控机的当前焦点窗口；先点一下那边的输入框" => {
+            "Typed into whatever is focused on the target — click its input box first"
+        }
+        "发送到被控机" => "Send to target",
+        "停止" => "Stop",
+        "读剪贴板" => "Read clipboard",
+        "用当前系统剪贴板覆盖编辑区" => "Replace the editor with the system clipboard",
+        "速度跟随「输入 ▾ → 输入手感 → 按键保持」；被控机卡就调大" => {
+            "Speed follows Input ▾ → Feel → Key hold; raise it if the target lags"
+        }
         // —— 剪贴板 ——
         "中转槽：空" => "Relay slot: empty",
         "本机剪贴板 {} 字" => "Local clipboard: {} chars",

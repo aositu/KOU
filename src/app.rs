@@ -29,6 +29,31 @@ use crate::shot;
 use crate::usb::{DeviceEntry, Service, Shared};
 use crate::video::{self, CameraEntry, VideoLink, VideoSource};
 
+/// 「粘贴板」一次发送任务：进度、跳过数、停止开关。
+///
+/// 为什么不用一条线程跑到底：参考软件的粘贴板只能硬等（有进度条但停止要等
+/// 下一轮循环），这里把停止做成原子开关，线程每敲一个字看一次，点「停止」
+/// 上半秒内就停。
+#[derive(Default)]
+pub struct PasteJob {
+    pub total: std::sync::atomic::AtomicUsize,
+    pub done: std::sync::atomic::AtomicUsize,
+    pub skipped: std::sync::atomic::AtomicUsize,
+    pub running: std::sync::atomic::AtomicBool,
+    pub stop: std::sync::atomic::AtomicBool,
+}
+
+impl PasteJob {
+    fn frac(&self) -> f32 {
+        let total = self.total.load(Ordering::Relaxed);
+        if total == 0 {
+            0.0
+        } else {
+            (self.done.load(Ordering::Relaxed) as f32 / total as f32).min(1.0)
+        }
+    }
+}
+
 /// 全屏浮层要让开 macOS 菜单栏的高度。
 ///
 /// 菜单栏在鼠标到达屏幕顶端时滑下来（标准 24、带刘海机型约 37），
@@ -326,6 +351,10 @@ pub struct App {
     led_rgb: [u8; 3],
     /// 上手提示卡片是否还开着（启动时按 config.show_tips 决定）。
     tip_open: bool,
+    /// 粘贴板面板：是否显示 / 编辑区文本 / 当前任务。
+    show_paste: bool,
+    paste_text: String,
+    paste_job: Option<Arc<PasteJob>>,
     /// 快捷键库编辑器：名称 / 组合键表达式草稿。
     sc_name: String,
     sc_combo: String,
@@ -431,6 +460,8 @@ impl App {
     pub fn new(ctx: egui::Context, shared: Arc<Shared>, notify: Notify) -> Self {
         // `kou --files`：启动就打开文件传输面板（调试/常用入口都方便）
         let start_files = std::env::args().any(|a| a == "--files");
+        // `kou --paste`：启动就打开粘贴板（调试与常用入口）
+        let start_paste = std::env::args().any(|a| a == "--paste");
         let (fs_job_tx, fs_job_rx) = std::sync::mpsc::channel::<JobMsg>();
         // USB 服务线程必须在 UI 线程之外常驻（见 usb.rs 里 UsbService 的说明）
         let config = Config::load();
@@ -493,6 +524,14 @@ impl App {
             switch_after: None,
             led_rgb: [24, 96, 200],
             tip_open: tips_on,
+            show_paste: start_paste,
+            // 用 --paste 直接打开面板时顺手带上系统剪贴板里的内容
+            paste_text: if start_paste {
+                Self::system_clipboard_read().unwrap_or_default()
+            } else {
+                String::new()
+            },
+            paste_job: None,
             sc_name: String::new(),
             sc_combo: String::new(),
             show_chat: false,
@@ -2307,6 +2346,7 @@ impl App {
         }
         self.video_panel(ui);
         self.tip_overlay(ui.ctx());
+        self.paste_board(ui.ctx());
         self.agent_windows(ui.ctx());
 
         // 破坏性动作的二次确认
@@ -2938,6 +2978,13 @@ impl App {
 
     fn menu_clip(&mut self, ui: &mut egui::Ui) {
         if ui
+            .button(t("粘贴板…"))
+            .on_hover_text(t("多行编辑 + 进度条 + 随时停止（长文本 / 代码片段用这个）"))
+            .clicked()
+        {
+            self.open_paste_board();
+        }
+        if ui
             .button(t("发送剪贴板"))
             .on_hover_text(t("直接发此刻本机剪贴板；有 agent 就 Unicode 直输（中文/emoji 都行），没有就 HID 逐字打字（仅 ASCII）"))
             .clicked()
@@ -3092,6 +3139,243 @@ impl App {
                 .size(10.0)
                 .color(pal().dim),
         );
+    }
+
+    /// 粘贴板面板：多行编辑 → 逐字发送，带进度与停止。
+    ///
+    /// 和参考软件的区别：它只能发 ASCII、固定 ~10 字/秒、停止要等下一轮；
+    /// 这里跟着「按键保持」走速度，有 agent 时整段 Unicode 直输（秒发），
+    /// 停止是原子开关，点完立刻生效。
+    fn paste_board(&mut self, ctx: &egui::Context) {
+        if !self.show_paste {
+            return;
+        }
+        let mut open = self.show_paste;
+        let mut do_send = false;
+        let mut do_stop = false;
+        let mut do_read = false;
+        egui::Window::new(t("粘贴板"))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(430.0)
+            .default_pos(egui::pos2(
+                ctx.content_rect().center().x - 215.0,
+                ctx.content_rect().top() + 120.0,
+            ))
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(t("敲进被控机的当前焦点窗口；先点一下那边的输入框"))
+                        .size(10.5)
+                        .color(pal().dim),
+                );
+                egui::ScrollArea::vertical()
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.paste_text)
+                                .desired_rows(8)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("粘贴或输入要发送的文本…"),
+                        );
+                    });
+                let total = self.paste_text.chars().count();
+                let non_ascii = self.paste_text.chars().any(|c| !c.is_ascii());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{total} 字"))
+                            .size(10.5)
+                            .color(pal().dim),
+                    );
+                    if non_ascii {
+                        let agent = self.agent_online();
+                        ui.label(
+                            RichText::new(if agent {
+                                "含非 ASCII：走 agent Unicode 直输"
+                            } else {
+                                "含非 ASCII：没 agent 只能发 ASCII 部分"
+                            })
+                            .size(10.5)
+                            .color(if agent { pal().accent } else { pal().warn }),
+                        );
+                    }
+                });
+
+                // 进度
+                let job = self.paste_job.clone();
+                if let Some(job) = &job {
+                    let running = job.running.load(Ordering::Relaxed);
+                    let done = job.done.load(Ordering::Relaxed);
+                    let skipped = job.skipped.load(Ordering::Relaxed);
+                    let total = job.total.load(Ordering::Relaxed);
+                    ui.add(
+                        egui::ProgressBar::new(job.frac())
+                            .text(format!("{done}/{total} 字"))
+                            .desired_width(f32::INFINITY),
+                    );
+                    let tail = if skipped > 0 {
+                        format!("已跳过 {skipped} 个（HID 打不出来的字符）")
+                    } else if running {
+                        "发送中…".to_string()
+                    } else if done >= total {
+                        "已发送完".to_string()
+                    } else {
+                        "已停止".to_string()
+                    };
+                    ui.label(
+                        RichText::new(tail)
+                            .size(10.5)
+                            .color(if running { pal().accent } else { pal().dim }),
+                    );
+                }
+
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let busy = job
+                        .as_ref()
+                        .map(|j| j.running.load(Ordering::Relaxed))
+                        .unwrap_or(false);
+                    if ui
+                        .add_enabled(
+                            !busy && total > 0,
+                            egui::Button::new(t("发送到被控机")),
+                        )
+                        .clicked()
+                    {
+                        do_send = true;
+                    }
+                    if ui
+                        .add_enabled(busy, egui::Button::new(t("停止")))
+                        .clicked()
+                    {
+                        do_stop = true;
+                    }
+                    if ui
+                        .small_button(t("读剪贴板"))
+                        .on_hover_text(t("用当前系统剪贴板覆盖编辑区"))
+                        .clicked()
+                    {
+                        do_read = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{} ms/字", self.key_hold_ms))
+                                .size(10.0)
+                                .color(pal().dim),
+                        );
+                    });
+                });
+                ui.label(
+                    RichText::new(t("速度跟随「输入 ▾ → 输入手感 → 按键保持」；被控机卡就调大"))
+                        .size(9.5)
+                        .color(pal().dim),
+                );
+            });
+        self.show_paste = open;
+        if do_read {
+            if let Some(t) = Self::system_clipboard_read() {
+                self.paste_text = t;
+            } else {
+                self.toast("读不到系统剪贴板", pal().warn);
+            }
+        }
+        if do_stop {
+            if let Some(job) = &self.paste_job {
+                job.stop.store(true, Ordering::Relaxed);
+            }
+            self.pasting.store(false, Ordering::Relaxed);
+        }
+        if do_send {
+            self.begin_paste_board();
+        }
+        if self
+            .paste_job
+            .as_ref()
+            .map(|j| j.running.load(Ordering::Relaxed))
+            .unwrap_or(false)
+        {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+    }
+
+    fn open_paste_board(&mut self) {
+        if self.paste_text.trim().is_empty() {
+            if let Some(t) = Self::system_clipboard_read() {
+                self.paste_text = t;
+            }
+        }
+        self.show_paste = true;
+    }
+
+    /// 把编辑区内容发过去：有 agent 且含非 ASCII → 整段 Unicode 直输；
+    /// 其余走 HID 逐字（进度可停）。
+    fn begin_paste_board(&mut self) {
+        if !self.connected() {
+            self.toast("还没连上被控机", pal().warn);
+            return;
+        }
+        let text = self.paste_text.clone();
+        let n = text.chars().count();
+        if n == 0 {
+            return;
+        }
+        if Self::needs_unicode(&text) && self.agent_online() {
+            if let Some(service) = &self.service {
+                service.agent_more(serde_json::json!({
+                    "cmd": "agent", "action": "type", "text": text
+                }));
+            }
+            self.toast(format!("已走 Unicode 直输（{n} 字）"), pal().accent);
+            return;
+        }
+        if self.pasting.swap(true, Ordering::Relaxed) {
+            self.toast("上一次还在发，先点停止", pal().warn);
+            return;
+        }
+        let Some(service) = &self.service else {
+            self.pasting.store(false, Ordering::Relaxed);
+            return;
+        };
+        let job = Arc::new(PasteJob::default());
+        job.total.store(n, Ordering::Relaxed);
+        job.running.store(true, Ordering::Relaxed);
+        let tx = service.packet_tx();
+        let flag = Arc::clone(&self.pasting);
+        let shared = Arc::clone(&self.shared);
+        let hold = self.key_hold_ms.clamp(5, 300) as u64;
+        let j = Arc::clone(&job);
+        std::thread::spawn(move || {
+            for ch in text.chars() {
+                if j.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match char_usage(ch) {
+                    Some((hid, shift)) => {
+                        let mods = if shift { MOD_LSHIFT } else { 0 };
+                        let ok = tx
+                            .send_timeout(keyboard_packet(mods, &[hid]), Duration::from_millis(200))
+                            && {
+                                std::thread::sleep(Duration::from_millis(hold));
+                                tx.send_timeout(keyboard_packet(0, &[]), Duration::from_millis(200))
+                            };
+                        if !ok {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(12));
+                    }
+                    None => {
+                        j.skipped.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                j.done.fetch_add(1, Ordering::Relaxed);
+            }
+            j.running.store(false, Ordering::Relaxed);
+            flag.store(false, Ordering::Relaxed);
+            let done = j.done.load(Ordering::Relaxed);
+            let skipped = j.skipped.load(Ordering::Relaxed);
+            shared.log(format!("粘贴板：已发送 {done} 个字符，跳过 {skipped} 个"));
+        });
+        self.paste_job = Some(job);
     }
 
     /// 画面上浮一张上手提示（可关；关了写进 config，随时能从 ⚙ 打开）
