@@ -3150,12 +3150,15 @@ impl App {
         if !self.show_paste {
             return;
         }
-        let mut open = self.show_paste;
         let mut do_send = false;
         let mut do_stop = false;
         let mut do_read = false;
+        let mut do_close = false;
+        // 不用 .open()：那个由 egui 托管的关闭按钮会在点面板里的按钮时把窗口收掉，
+        // 导致进度条和「停止」一发送就看不见。这里改成面板内自己的「关闭」。
         egui::Window::new(t("粘贴板"))
-            .open(&mut open)
+            .id(egui::Id::new("kou-paste-board"))
+            .order(egui::Order::Foreground)
             .resizable(true)
             .default_width(430.0)
             .default_pos(egui::pos2(
@@ -3258,6 +3261,13 @@ impl App {
                         do_read = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text(t("关闭面板（不影响已开始的发送）"))
+                            .clicked()
+                        {
+                            do_close = true;
+                        }
                         ui.label(
                             RichText::new(format!("{} ms/字", self.key_hold_ms))
                                 .size(10.0)
@@ -3271,7 +3281,9 @@ impl App {
                         .color(pal().dim),
                 );
             });
-        self.show_paste = open;
+        if do_close {
+            self.show_paste = false;
+        }
         if do_read {
             if let Some(t) = Self::system_clipboard_read() {
                 self.paste_text = t;
@@ -3283,9 +3295,11 @@ impl App {
             if let Some(job) = &self.paste_job {
                 job.stop.store(true, Ordering::Relaxed);
             }
-            self.pasting.store(false, Ordering::Relaxed);
+            // 不动 self.pasting：让发送线程自己收尾（最多再等一个字），
+            // 否则用户能在旧线程还在发的时候又点一次发送，两条线程同时往被控机敲字。
         }
         if do_send {
+            self.show_paste = true; // 发送期间面板必须留着，否则进度和「停止」都没了
             self.begin_paste_board();
         }
         if self
@@ -3373,7 +3387,14 @@ impl App {
             flag.store(false, Ordering::Relaxed);
             let done = j.done.load(Ordering::Relaxed);
             let skipped = j.skipped.load(Ordering::Relaxed);
-            shared.log(format!("粘贴板：已发送 {done} 个字符，跳过 {skipped} 个"));
+            let total = j.total.load(Ordering::Relaxed);
+            if done < total {
+                shared.log(format!(
+                    "粘贴板：已停止，发出 {done}/{total} 个字符，跳过 {skipped} 个"
+                ));
+            } else {
+                shared.log(format!("粘贴板：已发送 {done} 个字符，跳过 {skipped} 个"));
+            }
         });
         self.paste_job = Some(job);
     }
@@ -3551,8 +3572,8 @@ impl App {
         svc.send_urgent(switch_packet(sub));
         self.switch_after = Some(Instant::now());
         let what = match sub {
-            SWITCH_MASTER => "切到本机",
-            SWITCH_TARGET => "切到被控机",
+            SWITCH_MASTER => "切到本机（键鼠不再到被控机）",
+            SWITCH_TARGET => "切到被控机（那边可能弹 U 盘提示，忽略即可）",
             SWITCH_FLOAT => "断开（悬空）",
             _ => "切换",
         };
